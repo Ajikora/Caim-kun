@@ -1,24 +1,46 @@
+import logging
 import os
+import time
+
+import aiohttp
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from media.state import DEFAULT_USER_AGENT, setup_logging
+
 load_dotenv()
+setup_logging()
+logger = logging.getLogger("caim.bot")
+
 
 class PersonalBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
+        self.start_time = time.monotonic()
+        self.http_session: aiohttp.ClientSession | None = None
 
     async def setup_hook(self):
-        for filename in os.listdir("./cogs"):
+        self.http_session = aiohttp.ClientSession(
+            headers={"User-Agent": DEFAULT_USER_AGENT}
+        )
+        for filename in sorted(os.listdir("./cogs")):
             if filename.endswith(".py") and not filename.startswith("_"):
                 await self.load_extension(f"cogs.{filename[:-3]}")
-                print(f"Loaded cog: {filename}")
+                logger.info(f"Loaded cog: {filename}")
 
     async def on_ready(self):
-        print(f"Logged in as {self.user} (ID: {self.user.id})")
+        if self.user is not None:
+            logger.info(f"Logged in as {self.user} (ID: {self.user.id})")
+
+    async def close(self):
+        if self.http_session is not None and not self.http_session.closed:
+            await self.http_session.close()
+            self.http_session = None
+        await super().close()
+
 
 def main():
     token = os.getenv("DISCORD_TOKEN")
@@ -26,6 +48,7 @@ def main():
         raise ValueError("DISCORD_TOKEN not found in .env file.")
     bot = PersonalBot()
     bot.run(token)
+
 
 if __name__ == "__main__":
     main()

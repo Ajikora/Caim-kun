@@ -3,6 +3,8 @@ venv/
 config/cookies.txt
 config/gallery-dl.json
 config/embed_fixers.json
+config/maintenance.json
+config/ignored_channels.json
 logs/
 __pycache__/
 .DS_Store

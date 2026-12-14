@@ -1,4 +1,4 @@
-import json
+import importlib
 import random
 import sys
 import time
@@ -9,56 +9,38 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-CONFIG_DIR = Path("config")
-LOGS_DIR = Path("logs")
-LOG_FILE = LOGS_DIR / "caim.log"
-MAINTENANCE_FILE = CONFIG_DIR / "maintenance.json"
-IGNORED_CHANNELS_FILE = CONFIG_DIR / "ignored_channels.json"
+from media.dialogue import DIALOGUE_POOLS
+from media.state import (
+    COOKIES_FILE,
+    LOG_FILE,
+    list_cookie_domains,
+    load_ignored_channels,
+    load_maintenance_state,
+    save_ignored_channels,
+    save_maintenance_state,
+)
 
 DEFAULT_ACTIVITY = discord.Activity(
     type=discord.ActivityType.watching, name="for links | /help"
 )
 
-
-def load_maintenance_state() -> dict:
-    if MAINTENANCE_FILE.exists():
-        try:
-            data = json.loads(MAINTENANCE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    "enabled": bool(data.get("enabled", False)),
-                    "reason": str(data.get("reason") or ""),
-                }
-        except Exception:
-            pass
-    return {"enabled": False, "reason": ""}
+_MEDIA_SUBMODULES = (
+    "media.state",
+    "media.dialogue",
+    "media.urls",
+    "media.captions",
+    "media.transcode",
+    "media.extractors",
+    "media.ui",
+)
 
 
-def save_maintenance_state(enabled: bool, reason: str = "") -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    MAINTENANCE_FILE.write_text(
-        json.dumps({"enabled": enabled, "reason": reason}, indent=2),
-        encoding="utf-8",
-    )
-
-
-def load_ignored_channels() -> set[int]:
-    if IGNORED_CHANNELS_FILE.exists():
-        try:
-            data = json.loads(IGNORED_CHANNELS_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return {int(cid) for cid in data}
-        except Exception:
-            pass
-    return set()
-
-
-def save_ignored_channels(channel_ids: set[int]) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    IGNORED_CHANNELS_FILE.write_text(
-        json.dumps(sorted(channel_ids), indent=2),
-        encoding="utf-8",
-    )
+def reload_media_modules() -> None:
+    """Reloads internal media/* modules in dependency order so hot-reloading picks up edits."""
+    for mod_name in _MEDIA_SUBMODULES:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            importlib.reload(mod)
 
 
 def format_uptime(seconds: float) -> str:
@@ -75,17 +57,6 @@ def format_uptime(seconds: float) -> str:
         parts.append(f"{minutes}m")
     parts.append(f"{secs}s")
     return " ".join(parts)
-
-
-def get_dialogue_pools() -> dict[str, dict]:
-    pools: dict[str, dict] = {}
-    media_mod = sys.modules.get("cogs.media")
-    if media_mod and hasattr(media_mod, "CAIM_DIALOGUE"):
-        pools["media"] = media_mod.CAIM_DIALOGUE
-    sauce_mod = sys.modules.get("cogs.sauce")
-    if sauce_mod and hasattr(sauce_mod, "SAUCE_DIALOGUE"):
-        pools["sauce"] = sauce_mod.SAUCE_DIALOGUE
-    return pools
 
 
 def build_help_embed(section: str, mode: str) -> discord.Embed:
@@ -381,7 +352,17 @@ class HelpSelect(discord.ui.Select):
 class HelpView(discord.ui.View):
     def __init__(self, author_id: int, mode: str):
         super().__init__(timeout=180.0)
+        self.message: discord.Message | None = None
         self.add_item(HelpSelect(author_id, mode))
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 def build_testmsg_embed(
@@ -421,6 +402,7 @@ def build_testmsg_embed(
 class TestMsgView(discord.ui.View):
     def __init__(self, author_id: int, user_name: str, pools: dict[str, dict]):
         super().__init__(timeout=180.0)
+        self.message: discord.Message | None = None
         self.author_id = author_id
         self.user_name = user_name
         self.pools = pools
@@ -455,6 +437,15 @@ class TestMsgView(discord.ui.View):
 
         self.add_item(self.pool_select)
         self.add_item(self.event_select)
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
     def _build_pool_options(self) -> list[discord.SelectOption]:
         options = []
@@ -567,7 +558,7 @@ class AdminCog(commands.Cog):
         mode = random.choice(("happy", "blunt"))
         embed = build_help_embed("overview", mode)
         view = HelpView(ctx.author.id, mode)
-        await ctx.reply(embed=embed, view=view, mention_author=False)
+        view.message = await ctx.reply(embed=embed, view=view, mention_author=False)
 
     @commands.hybrid_command(
         name="ignore",
@@ -662,6 +653,8 @@ class AdminCog(commands.Cog):
         if cog_name:
             target = cog_name if cog_name.startswith("cogs.") else f"cogs.{cog_name}"
             try:
+                if target == "cogs.media":
+                    reload_media_modules()
                 if target in self.bot.extensions:
                     await self.bot.reload_extension(target)
                     await ctx.reply(
@@ -682,6 +675,16 @@ class AdminCog(commands.Cog):
                     mention_author=False,
                     ephemeral=True,
                 )
+            return
+
+        try:
+            reload_media_modules()
+        except Exception as e:
+            await ctx.reply(
+                f"Failed to reload `media/*` modules:\n```py\n{type(e).__name__}: {e}\n```",
+                mention_author=False,
+                ephemeral=True,
+            )
             return
 
         reloaded = []
@@ -737,7 +740,8 @@ class AdminCog(commands.Cog):
     async def show_status(self, ctx: commands.Context):
         """Displays latency, uptime, maintenance mode, and config status."""
         ping_ms = round(self.bot.latency * 1000)
-        uptime = format_uptime(time.monotonic() - self.start_time)
+        start = getattr(self.bot, "start_time", self.start_time)
+        uptime = format_uptime(time.monotonic() - start)
         cogs = ", ".join(f"`{ext}`" for ext in sorted(self.bot.extensions)) or "None"
         maint = load_maintenance_state()
         state_str = (
@@ -751,18 +755,7 @@ class AdminCog(commands.Cog):
         embed.add_field(name="Loaded Cogs", value=cogs, inline=False)
 
         if await self.bot.is_owner(ctx.author):
-            cookies_path = Path("config/cookies.txt")
-            cookie_domains: set[str] = set()
-            if cookies_path.exists():
-                for line in cookies_path.read_text(
-                    encoding="utf-8", errors="ignore"
-                ).splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    parts = line.split("\t")
-                    if len(parts) >= 7:
-                        cookie_domains.add(parts[0].lstrip(".").lower())
+            cookie_domains = list_cookie_domains(COOKIES_FILE)
             cookie_state = (
                 ", ".join(f"`{d}`" for d in sorted(cookie_domains))
                 if cookie_domains
@@ -810,8 +803,7 @@ class AdminCog(commands.Cog):
     @commands.is_owner()
     async def test_messages(self, ctx: commands.Context):
         """Opens a dropdown browser for Caim's dialogue pools without flooding chat."""
-        pools = get_dialogue_pools()
-        if not pools:
+        if not DIALOGUE_POOLS:
             await ctx.reply(
                 "No dialogue pools are currently loaded.",
                 mention_author=False,
@@ -819,14 +811,15 @@ class AdminCog(commands.Cog):
             )
             return
 
-        view = TestMsgView(ctx.author.id, ctx.author.display_name, pools)
-        await ctx.reply(
+        view = TestMsgView(ctx.author.id, ctx.author.display_name, DIALOGUE_POOLS)
+        view.message = await ctx.reply(
             embed=view.current_embed(),
             view=view,
             mention_author=False,
             ephemeral=True,
         )
 
+    @help_command.error
     @reload_cogs.error
     @sync_tree.error
     @show_status.error
@@ -842,6 +835,13 @@ class AdminCog(commands.Cog):
                     mention_author=False,
                     ephemeral=True,
                 )
+            return
+        if isinstance(error, commands.NoPrivateMessage):
+            await ctx.reply(
+                "This command can only be used inside a server.",
+                mention_author=False,
+                ephemeral=True,
+            )
             return
         await ctx.reply(
             f"Error: `{error}`",

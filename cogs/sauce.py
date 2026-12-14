@@ -1,7 +1,8 @@
-import html
+import io
+import logging
 import os
 import random
-import re
+from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
 import aiohttp
@@ -9,57 +10,28 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-URL_REGEX = re.compile(r"https?://[^\s<>]+")
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+from media.dialogue import get_sauce_line
+from media.extractors import fetch_og_image_from_url, fetch_twitter_details
+from media.state import DEFAULT_USER_AGENT
+from media.urls import (
+    IMAGE_EXTS,
+    URL_REGEX,
+    clean_extracted_url,
+    host_matches,
+    is_safe_public_url,
+    validate_public_url,
+)
 
-SAUCE_DIALOGUE = {
-    "happy": {
-        "no_image_cmd": [
-            "Reply to an image with `!sauce` or pass an image/link, {user}! (・ω・)ノ",
-            "Huh? I don't see an image there, {user}! Reply to one with `!sauce` or attach it to `/sauce` so I can look it up! (・・?)",
-        ],
-        "no_image_ctx": [
-            "Oops, I couldn't find an image on that message, {user}! (；・∀・)",
-            "There's no image here to search! Try right-clicking a message with a picture instead. (´･ω･)",
-        ],
-        "no_matches": [
-            "Aww, SauceNAO didn't find a strong match, {user}. Try the manual buttons below! (；´Д｀)",
-            "Hmm, nothing came up on SauceNAO... Maybe one of the links below will catch it! (´• ω •)",
-        ],
-        "no_key": [
-            "Here you go, {user}! Use the buttons below to track down the artist! (ﾉ´ヮ´)ﾉ",
-            "Ready to hunt for the source! Pick a search engine below, {user}! ٩(ˊᗜˋ)و",
-        ],
-    },
-    "blunt": {
-        "no_image_cmd": [
-            "Sigh... You need to reply to an image, attach one, or give me a link, {user}. I'm not a mind reader. (ಠ_ಠ)",
-            "There's nothing for me to search here, {user}. Give me an actual image next time. ( ￣っ￣)",
-        ],
-        "no_image_ctx": [
-            "That message doesn't even have an image on it, {user}. How inefficient. (눈_눈)",
-            "Hmph. No image found. Don't waste my time on text-only messages. (｀へ´)",
-        ],
-        "no_matches": [
-            "SauceNAO turned up nothing useful. You'll have to check the links below yourself, {user}. (￣ヘ￣)",
-            "No solid matches. My simulations can't fix a dead end, so try the buttons below. (¬⤙¬)",
-        ],
-        "no_key": [
-            "Use the links below to find the artist yourself, {user}. (Add `SAUCENAO_API_KEY` to `.env` if you want me to do your dirty work.) (¬_¬)",
-            "Here are your search links, {user}. Don't say I never do anything for you. (￣^￣)",
-        ],
-    },
-}
+logger = logging.getLogger("caim.sauce")
 
-
-def get_sauce_line(mode: str, event: str, user: str) -> str:
-    pool = SAUCE_DIALOGUE.get(mode, SAUCE_DIALOGUE["happy"])[event]
-    return random.choice(pool).format(user=user)
+SAUCE_IMAGE_EXTS = tuple(IMAGE_EXTS) + (".gif",)
+MAX_DISCORD_BUTTON_URL_LEN = 512
+MAX_SAUCE_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 def is_direct_image_url(url: str) -> bool:
     path = urlparse(url).path.lower()
-    return path.endswith(IMAGE_EXTS)
+    return path.endswith(SAUCE_IMAGE_EXTS)
 
 
 def extract_image_url(message: discord.Message) -> str | None:
@@ -67,7 +39,7 @@ def extract_image_url(message: discord.Message) -> str | None:
     for att in message.attachments:
         if att.content_type and att.content_type.startswith("image/"):
             return att.url
-        if att.filename.lower().endswith(IMAGE_EXTS):
+        if att.filename.lower().endswith(SAUCE_IMAGE_EXTS):
             return att.url
 
     for emb in message.embeds:
@@ -78,7 +50,8 @@ def extract_image_url(message: discord.Message) -> str | None:
 
     if message.content:
         for raw_url in URL_REGEX.findall(message.content):
-            clean = raw_url.rstrip("|")
+            candidate = raw_url[1] if isinstance(raw_url, tuple) else raw_url
+            clean = clean_extracted_url(candidate)
             if is_direct_image_url(clean):
                 return clean
 
@@ -88,33 +61,30 @@ def extract_image_url(message: discord.Message) -> str | None:
 class ReverseSearchView(discord.ui.View):
     def __init__(self, image_url: str):
         super().__init__(timeout=None)
+        if host_matches(image_url, ("pximg.net",)):
+            return
+
         encoded = quote_plus(image_url)
-        self.add_item(
-            discord.ui.Button(
-                style=discord.ButtonStyle.link,
-                label="SauceNAO",
-                url=f"https://saucenao.com/search.php?url={encoded}",
-            )
-        )
-        self.add_item(
-            discord.ui.Button(
-                style=discord.ButtonStyle.link,
-                label="ASCII2D",
-                url=f"https://ascii2d.net/search/url/{encoded}",
-            )
-        )
-        self.add_item(
-            discord.ui.Button(
-                style=discord.ButtonStyle.link,
-                label="Google Lens",
-                url=f"https://lens.google.com/uploadbyurl?url={encoded}",
-            )
-        )
+        buttons = [
+            ("SauceNAO", f"https://saucenao.com/search.php?url={encoded}"),
+            ("ASCII2D", f"https://ascii2d.net/search/url/{encoded}"),
+            ("Google Lens", f"https://lens.google.com/uploadbyurl?url={encoded}"),
+        ]
+        for label, target in buttons:
+            if len(target) <= MAX_DISCORD_BUTTON_URL_LEN:
+                self.add_item(
+                    discord.ui.Button(
+                        style=discord.ButtonStyle.link,
+                        label=label,
+                        url=target,
+                    )
+                )
 
 
 class SauceCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._own_session: aiohttp.ClientSession | None = None
         self.ctx_menu = app_commands.ContextMenu(
             name="Find Sauce",
             callback=self.find_sauce_context,
@@ -125,23 +95,38 @@ class SauceCog(commands.Cog):
         )
         self.bot.tree.add_command(self.ctx_menu)
 
+    def get_http_session(self) -> aiohttp.ClientSession:
+        """Returns the bot's shared aiohttp ClientSession, creating a fallback if needed."""
+        session = getattr(self.bot, "http_session", None)
+        if session is not None and not session.closed:
+            return session
+        if self._own_session is None or self._own_session.closed:
+            self._own_session = aiohttp.ClientSession(
+                headers={"User-Agent": DEFAULT_USER_AGENT}
+            )
+        return self._own_session
+
     async def cog_unload(self):
         self.bot.tree.remove_command(self.ctx_menu.name, type=self.ctx_menu.type)
+        if self._own_session is not None and not self._own_session.closed:
+            await self._own_session.close()
+            self._own_session = None
 
     async def resolve_image_from_url(self, raw_url: str) -> str | None:
         """Resolves a direct image URL from a raw image link or a webpage link (Twitter, Pixiv, etc.)."""
-        url = raw_url.strip("<>|")
-        if not url.startswith(("http://", "https://")):
+        url = clean_extracted_url(raw_url.strip("<>|"))
+        if not is_safe_public_url(url) or not await validate_public_url(url):
             return None
 
         if is_direct_image_url(url):
             return url
 
+        session = self.get_http_session()
         media_cog = self.bot.get_cog("MediaCog")
         if media_cog is not None:
             if "twitter.com" in url.lower() or "x.com" in url.lower():
                 try:
-                    _, _, _, _, fx_entries = await media_cog.fetch_twitter_details(url)
+                    _, _, _, _, fx_entries, _ = await fetch_twitter_details(url, session)
                     for candidates, _ in fx_entries:
                         for cand in candidates:
                             if is_direct_image_url(cand) or "pbs.twimg.com" in cand:
@@ -158,43 +143,7 @@ class SauceCog(commands.Cog):
             except Exception:
                 pass
 
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
-        }
-        try:
-            timeout = aiohttp.ClientTimeout(total=8)
-            async with aiohttp.ClientSession(
-                timeout=timeout, headers=headers
-            ) as session:
-                async with session.get(url, allow_redirects=True) as resp:
-                    if resp.status != 200:
-                        return None
-                    ctype = resp.headers.get("Content-Type", "").lower()
-                    if ctype.startswith("image/"):
-                        return str(resp.url)
-                    page = await resp.text(errors="ignore")
-        except Exception:
-            return None
-
-        for prop in ("og:image:secure_url", "og:image", "twitter:image"):
-            m = re.search(
-                rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
-                page,
-                re.IGNORECASE,
-            )
-            if not m:
-                m = re.search(
-                    rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
-                    page,
-                    re.IGNORECASE,
-                )
-            if m:
-                return html.unescape(m.group(1)).strip()
-
-        return None
+        return await fetch_og_image_from_url(url, session)
 
     async def resolve_image_from_message(self, message: discord.Message) -> str | None:
         """Finds an image from a message, Caim-kun's linked upload, or a URL in the message text."""
@@ -203,11 +152,8 @@ class SauceCog(commands.Cog):
             return direct
 
         media_cog = self.bot.get_cog("MediaCog")
-        if media_cog is not None and message.id in getattr(
-            media_cog, "sent_messages", {}
-        ):
-            _, bot_msg_ids = media_cog.sent_messages[message.id]
-            for mid in bot_msg_ids:
+        if media_cog is not None and hasattr(media_cog, "get_uploaded_message_ids"):
+            for mid in media_cog.get_uploaded_message_ids(message.id):
                 try:
                     bot_msg = await message.channel.fetch_message(mid)
                     found = extract_image_url(bot_msg)
@@ -219,32 +165,104 @@ class SauceCog(commands.Cog):
         if message.content:
             match = URL_REGEX.search(message.content)
             if match:
-                return await self.resolve_image_from_url(match.group(0))
+                return await self.resolve_image_from_url(match.group(2))
 
         return None
 
-    async def query_saucenao(self, image_url: str) -> list[dict]:
+    async def _fetch_pixiv_bytes(self, image_url: str) -> tuple[bytes, str] | None:
+        """Downloads a Pixiv image with Referer header so SauceNAO and Discord can use it."""
+        if not await validate_public_url(image_url):
+            return None
+
+        session = self.get_http_session()
+        headers = {
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Referer": "https://www.pixiv.net/",
+        }
+        timeout = aiohttp.ClientTimeout(total=12)
+        try:
+            async with session.get(image_url, headers=headers, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf.extend(chunk)
+                    if len(buf) > MAX_SAUCE_IMAGE_BYTES:
+                        return None
+                if not buf:
+                    return None
+                suffix = Path(urlparse(image_url).path).suffix.lower()
+                ext = suffix if suffix in SAUCE_IMAGE_EXTS else ".jpg"
+                return bytes(buf), ext
+        except Exception as e:
+            logger.info(f"[Sauce] Failed to fetch Pixiv preview: {type(e).__name__}: {e}")
+            return None
+
+    async def query_saucenao(
+        self,
+        image_url: str,
+        image_bytes: tuple[bytes, str] | None = None,
+    ) -> tuple[list[dict], str | None]:
+        """Queries SauceNAO by URL or uploaded bytes, returning (matches, error_kind)."""
         api_key = os.getenv("SAUCENAO_API_KEY")
         if not api_key:
-            return []
+            return [], None
 
-        params = {
-            "output_type": 2,
-            "api_key": api_key,
-            "numres": 3,
-            "url": image_url,
-        }
+        session = self.get_http_session()
+        timeout = aiohttp.ClientTimeout(total=12)
+
         try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(
-                    "https://saucenao.com/search.php", params=params
-                ) as resp:
-                    if resp.status != 200:
-                        return []
-                    data = await resp.json(content_type=None)
-        except Exception:
-            return []
+            if image_bytes is not None:
+                raw_bytes, ext = image_bytes
+                form = aiohttp.FormData()
+                form.add_field("output_type", "2")
+                form.add_field("api_key", api_key)
+                form.add_field("numres", "3")
+                form.add_field(
+                    "file",
+                    raw_bytes,
+                    filename=f"image{ext}",
+                    content_type="application/octet-stream",
+                )
+                req_ctx = session.post(
+                    "https://saucenao.com/search.php",
+                    data=form,
+                    timeout=timeout,
+                )
+            else:
+                params = {
+                    "output_type": 2,
+                    "api_key": api_key,
+                    "numres": 3,
+                    "url": image_url,
+                }
+                req_ctx = session.get(
+                    "https://saucenao.com/search.php",
+                    params=params,
+                    timeout=timeout,
+                )
+
+            async with req_ctx as resp:
+                if resp.status == 429:
+                    return [], "rate_limited"
+                if resp.status != 200:
+                    logger.warning(f"[Sauce] SauceNAO HTTP {resp.status}")
+                    return [], "api_error"
+                data = await resp.json(content_type=None)
+        except Exception as e:
+            logger.warning(f"[Sauce] SauceNAO request failed: {type(e).__name__}: {e}")
+            return [], "api_error"
+
+        resp_header = data.get("header") or {}
+        status_code = resp_header.get("status", 0)
+        status_msg = str(resp_header.get("message") or "").lower()
+        if status_code == -2 or any(
+            kw in status_msg for kw in ("limit", "rate", "exceeded")
+        ):
+            return [], "rate_limited"
+        if isinstance(status_code, (int, float)) and status_code < 0:
+            logger.warning(f"[Sauce] SauceNAO error status {status_code}: {status_msg}")
+            return [], "api_error"
 
         matches = []
         for item in data.get("results") or []:
@@ -282,33 +300,48 @@ class SauceCog(commands.Cog):
                     "url": ext_urls[0] if ext_urls else None,
                 }
             )
-        return matches
+        return matches, None
 
     async def build_sauce_response(
         self, image_url: str, mode: str, user_name: str
-    ) -> tuple[discord.Embed, discord.ui.View]:
-        matches = await self.query_saucenao(image_url)
+    ) -> tuple[discord.Embed, discord.ui.View | None, discord.File | None]:
+        pixiv_bytes: tuple[bytes, str] | None = None
+        if host_matches(image_url, ("pximg.net",)):
+            pixiv_bytes = await self._fetch_pixiv_bytes(image_url)
+
+        matches, error_kind = await self.query_saucenao(image_url, image_bytes=pixiv_bytes)
         embed = discord.Embed(title="Sauce Lookup")
-        embed.set_thumbnail(url=image_url)
+
+        preview_file: discord.File | None = None
+        if pixiv_bytes is not None:
+            raw_bytes, ext = pixiv_bytes
+            fname = f"sauce_preview{ext}"
+            preview_file = discord.File(io.BytesIO(raw_bytes), filename=fname)
+            embed.set_thumbnail(url=f"attachment://{fname}")
+        elif not host_matches(image_url, ("pximg.net",)):
+            embed.set_thumbnail(url=image_url)
 
         if matches:
             lines = []
             for m in matches:
-                title = m["title"]
+                safe_title = m["title"].replace("[", r"\[").replace("]", r"\]")
                 if m["url"]:
-                    entry = f"**{m['similarity']:.1f}%** [{title}]({m['url']})"
+                    entry = f"**{m['similarity']:.1f}%** [{safe_title}]({m['url']})"
                 else:
-                    entry = f"**{m['similarity']:.1f}%** {title}"
+                    entry = f"**{m['similarity']:.1f}%** {safe_title}"
                 if m["author"]:
                     entry += f" by {m['author']}"
                 lines.append(entry)
             embed.description = "\n".join(lines)
+        elif error_kind in ("rate_limited", "api_error"):
+            embed.description = get_sauce_line(mode, error_kind, user_name)
         elif os.getenv("SAUCENAO_API_KEY"):
             embed.description = get_sauce_line(mode, "no_matches", user_name)
         else:
             embed.description = get_sauce_line(mode, "no_key", user_name)
 
-        return embed, ReverseSearchView(image_url)
+        view = ReverseSearchView(image_url)
+        return embed, (view if view.children else None), preview_file
 
     @commands.hybrid_command(
         name="sauce",
@@ -355,8 +388,15 @@ class SauceCog(commands.Cog):
             )
             return
 
-        embed, view = await self.build_sauce_response(target_url, mode, user_name)
-        await ctx.reply(embed=embed, view=view, mention_author=False)
+        embed, view, preview_file = await self.build_sauce_response(
+            target_url, mode, user_name
+        )
+        send_kwargs: dict = {"embed": embed, "mention_author": False}
+        if view is not None:
+            send_kwargs["view"] = view
+        if preview_file is not None:
+            send_kwargs["file"] = preview_file
+        await ctx.reply(**send_kwargs)
 
     async def find_sauce_context(
         self, interaction: discord.Interaction, message: discord.Message
@@ -372,8 +412,15 @@ class SauceCog(commands.Cog):
             )
             return
 
-        embed, view = await self.build_sauce_response(target_url, mode, user_name)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        embed, view, preview_file = await self.build_sauce_response(
+            target_url, mode, user_name
+        )
+        send_kwargs: dict = {"embed": embed, "ephemeral": True}
+        if view is not None:
+            send_kwargs["view"] = view
+        if preview_file is not None:
+            send_kwargs["file"] = preview_file
+        await interaction.followup.send(**send_kwargs)
 
 
 async def setup(bot: commands.Bot):

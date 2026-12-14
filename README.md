@@ -10,7 +10,7 @@ Inspired by BeatButton's [beattie](https://github.com/BeatButton/beattie) bot [I
 * **Automatic Link Cleanup:** Rewrites third-party embed-fixer domains (`fxtwitter`, `vxtwitter`, `phixiv`, `vxtiktok`, etc.), strips tracking parameters, and handles trailing X/Twitter suffixes (`/photo/1`, `/video`, `/en`).
 * **Smart Compression & Galleries:** Converts heavy PNGs to WebP/JPEG, compresses oversized videos via `ffmpeg` to fit the server's upload cap, and asks for confirmation before uploading galleries larger than 10 files.
 * **Captions, Quotes & Translations:** Preserves post captions, quoted/replied tweets, and spoiler tags (`||link||`), and automatically translates non-English captions to English.
-* **Doujinshi Metadata Cards:** Posts clean cover and tag embeds (with mirror/search links) for E-Hentai, ExHentai, nhentai, Hitomi, and MyReadingManga instead of failing to embed, embedding a generic link preview, or flooding discord channels with every page if you are using a standard link-embedder,  .
+* **Doujinshi Metadata Cards:** Posts clean cover and tag embeds (with mirror/search links) for E-Hentai, ExHentai, nhentai, Hitomi, and MyReadingManga instead of failing to embed, embedding a generic link preview, or flooding Discord channels with every page if you are using a standard link-embedder.
 * **Persistent Controls & Persona:** Includes a `🗑️` delete button that works even after bot restarts, plus fun little Caim-themed status updates, greetings (`/hi` or `@Caim-kun`), and admin controls.
 
 ## Why Self-Host Native Uploads Instead of Link-Swapping Fixers?
@@ -27,11 +27,13 @@ Public embed-fixer domains and link-rewriting bots are great for zero-setup conv
 This repository contains the bot's source code only; personal tokens, cookies, and runtime logs are excluded via `.gitignore`. To run your own instance:
 
 1. **System Requirements:** Python 3.11+ and `ffmpeg` / `ffprobe` installed on your system path.
-2. **Environment Variables:** Create a `.env` file in the root directory containing your Discord bot token (`DISCORD_TOKEN=...`) and any optional sauce/API keys.
-3. **Optional Auth & Cookies:** Place a Netscape-format `cookies.txt` and/or `gallery-dl.json` inside `config/` if you want access to login-walled sites (such as Pixiv, Bilibili, ExHentai, or Xiaohongshu).
-4. **Install & Run:**
+2. **Discord Bot Setup:** In the [Discord Developer Portal](https://discord.com/developers/applications), enable the **Message Content Intent** under **Bot -> Privileged Gateway Intents** so Caim can detect links and `!` prefix commands.
+3. **Environment Variables:** Copy `.env.example` to `.env` in the root directory and fill in your `DISCORD_TOKEN` (required), plus optional `SAUCENAO_API_KEY` and `TRANSLATE_EMOJI` (defaults to `🌐`).
+4. **Optional Auth & Cookies:** Place a Netscape-format `cookies.txt` and/or `gallery-dl.json` inside `config/` if you want access to login-walled sites (such as Pixiv, Bilibili, ExHentai, or Xiaohongshu).
+5. **Install & Run:**
    ```bash
    python3 -m venv venv
    source venv/bin/activate
    pip install -r requirements.txt
    python bot.py
+   ```
