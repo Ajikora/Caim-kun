@@ -1,6 +1,6 @@
 # Caim-kun
 
-A Discord media-embedding bot themed after **Caim** from *Granblue Fantasy* (The cutest boy in all the skies! ( ◡̀  ̫ ◡́) ✧). Built with `discord.py`, `gallery-dl`, `yt-dlp`, and `ffmpeg`.
+A Discord media-embedding bot themed after [**Caim**](https://gbf.wiki/Caim) from *Granblue Fantasy* (The cutest boy in all the skies! ( ◡̀  ̫ ◡́) ✧). Built with `discord.py`, `gallery-dl`, `yt-dlp`, and `ffmpeg`.
 
 Inspired by BeatButton's [beattie](https://github.com/BeatButton/beattie) bot [In loving memory of a really good discord bot (｡•́︿•̀｡)].
 
