@@ -1,0 +1,8 @@
+.env
+venv/
+config/cookies.txt
+config/gallery-dl.json
+config/embed_fixers.json
+logs/
+__pycache__/
+.DS_Store
