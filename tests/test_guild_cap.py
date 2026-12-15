@@ -27,17 +27,28 @@ class MediaBoundaryTests(unittest.IsolatedAsyncioTestCase):
             return_value={"gmetadata": [{"thumb": "https://example.test/cover.jpg"}]}
         ))
         message.guild.filesize_limit = 100
-        for size in (85, 86, 101):
+        for size in (0, 85, 86, 101):
             async def send(**kwargs):
                 if "file" in kwargs:
                     kwargs["file"].close()
             message.channel.send = AsyncMock(side_effect=send)
-            session.get.return_value.__aenter__.return_value = Mock(status=200, read=AsyncMock(return_value=bytes(size)))
+            consumed = []
+
+            async def chunks(chunk_size):
+                for start in range(0, size, 10):
+                    consumed.append(start)
+                    yield bytes(min(10, size - start))
+
+            response = Mock(status=200, read=AsyncMock(return_value=bytes(size)))
+            response.content.iter_chunked = chunks
+            session.get.return_value.__aenter__.return_value = response
             with self.subTest(size=size), patch.object(media, "load_cookies_for_host", return_value={}):
                 await media.MediaCog.handle_exhentai(cog, message, url, "1", "fixture", False)
                 self.assertEqual(cog.fetch_range_one_cover.await_args.args[2], 85)
                 message.channel.send.assert_awaited_once()
                 self.assertEqual("file" in message.channel.send.await_args.kwargs, size == 85)
+                self.assertEqual(consumed, list(range(0, min(size, 90), 10)))
+                response.read.assert_not_awaited()
 
     async def test_guild_limit_smaller_than_dm_default(self):
         cog = Mock(download_semaphore=asyncio.Semaphore(2), deleted_sources=set(), record_bot_message=AsyncMock())

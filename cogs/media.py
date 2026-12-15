@@ -499,13 +499,19 @@ class MediaCog(commands.Cog):
                             timeout=timeout,
                         ) as t_resp:
                             if t_resp.status == 200:
-                                raw = await t_resp.read()
-                                if 0 < len(raw) <= max_file_bytes:
-                                    suffix = Path(urlparse(cand).path).suffix.lower()
-                                    ext = suffix if suffix in IMAGE_EXTS else ".jpg"
-                                    cover_path = tmp_path / f"cover{ext}"
-                                    cover_path.write_bytes(raw)
-                                    break
+                                raw = bytearray()
+                                async for chunk in t_resp.content.iter_chunked(65536):
+                                    if len(raw) + len(chunk) > max_file_bytes:
+                                        break
+                                    raw.extend(chunk)
+                                else:
+                                    if raw:
+                                        suffix = Path(urlparse(cand).path).suffix.lower()
+                                        ext = suffix if suffix in IMAGE_EXTS else ".jpg"
+                                        candidate_path = tmp_path / f"cover{ext}"
+                                        candidate_path.write_bytes(raw)
+                                        cover_path = candidate_path
+                                        break
                     except Exception:
                         continue
 
