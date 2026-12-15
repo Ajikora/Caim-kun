@@ -91,3 +91,17 @@ class MediaBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(Path(cmd[-1]), sibling)
                 unlink.assert_called_once_with(missing_ok=True)
                 self.assertEqual(sibling.read_bytes(), b"sibling")
+
+    async def test_locked_empty_encode_keeps_failure_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory) / "clip.mp4"
+            src.write_bytes(bytes(100))
+            with (
+                patch.object(media.shutil, "which", return_value="synthetic"),
+                synthetic_probe(b'{"format":{"duration":"0.001"}}'),
+                patch.object(media, "_run_proc", AsyncMock(return_value=(0, ""))),
+                patch.object(Path, "unlink", side_effect=PermissionError("locked")),
+                self.assertLogs("caim.transcode", "WARNING"),
+            ):
+                self.assertIsNone(await media.compress_video_to_limit(src, 50))
+            self.assertEqual(src.with_name("clip_compressed.mp4").stat().st_size, 0)

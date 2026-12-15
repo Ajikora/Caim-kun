@@ -250,5 +250,5 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
         )
         return out_path
 
-    out_path.unlink(missing_ok=True)
+    _discard_failed_encode(out_path)
     return None
