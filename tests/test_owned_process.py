@@ -63,6 +63,30 @@ class SubprocessTests(unittest.IsolatedAsyncioTestCase):
         proc.kill.assert_called_once()
         proc.wait.assert_awaited_once()
 
+    async def test_timeout_after_parent_exits_with_inherited_pipes(self):
+        executable = sys._base_executable
+        code = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(0.8)'], stdout=sys.stdout, stderr=sys.stderr)"
+        )
+        child = await asyncio.create_subprocess_exec(
+            executable, "-c", code,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(3):
+                while child.returncode is None:
+                    await asyncio.sleep(0.01)
+            self.assertEqual(child.returncode, 0)
+            with (
+                patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=child)),
+                patch.object(child, "kill", side_effect=AssertionError("parent already exited")),
+            ):
+                self.assertEqual(await asyncio.wait_for(media._run_proc(["synthetic"], 0.02), 2), (-1, "timed out"))
+        finally:
+            await asyncio.wait_for(child.communicate(), 3)
+
     async def test_cancellation_survives_repeated_cancel_and_wait_error(self):
         started = asyncio.Event()
         waiting = asyncio.Event()

@@ -24,11 +24,9 @@ async def communicate(proc: asyncio.subprocess.Process, timeout: float) -> tuple
         cancelled = False
         while not cleanup.done():
             try:
-                await asyncio.shield(cleanup)
+                await asyncio.wait({cleanup})
             except asyncio.CancelledError:
                 cancelled = True
-            except (TimeoutError, OSError):
-                break
         try:
             cleanup.result()
         except (TimeoutError, OSError):
