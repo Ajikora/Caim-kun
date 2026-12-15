@@ -500,7 +500,7 @@ class MediaCog(commands.Cog):
                         ) as t_resp:
                             if t_resp.status == 200:
                                 raw = await t_resp.read()
-                                if raw:
+                                if 0 < len(raw) <= max_file_bytes:
                                     suffix = Path(urlparse(cand).path).suffix.lower()
                                     ext = suffix if suffix in IMAGE_EXTS else ".jpg"
                                     cover_path = tmp_path / f"cover{ext}"
