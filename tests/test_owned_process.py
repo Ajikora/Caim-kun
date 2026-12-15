@@ -10,6 +10,23 @@ from media import process
 
 
 class SubprocessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pipe_read_failure_reaps_child(self):
+        child = await process.create_process(
+            sys._base_executable, "-c", "import time; time.sleep(10)",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            error = OSError("pipe read failed")
+            child.stdout.set_exception(error)
+            with self.assertRaises(OSError) as raised:
+                await process.communicate(child, 2)
+            self.assertIs(raised.exception, error)
+            self.assertIsNotNone(child.returncode)
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await asyncio.wait_for(child.wait(), 2)
+
     async def test_cancel_before_creation_returns_handle(self):
         spawn = asyncio.create_subprocess_exec
         started = asyncio.Event()

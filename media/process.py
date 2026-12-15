@@ -59,6 +59,7 @@ async def create_process(*args, **kwargs) -> asyncio.subprocess.Process:
 async def communicate(proc: asyncio.subprocess.Process, timeout: float) -> tuple[bytes, bytes]:
     try:
         return await asyncio.wait_for(proc.communicate(), timeout)
-    except (TimeoutError, asyncio.CancelledError):
+    except (OSError, asyncio.CancelledError):
+        # TimeoutError and pipe I/O errors can both leave the child running.
         await _finish_cleanup(proc)
         raise
