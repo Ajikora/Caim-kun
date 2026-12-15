@@ -700,6 +700,9 @@ class MediaCog(commands.Cog):
         except json.JSONDecodeError:
             return [], None, None
 
+        if not isinstance(items, list):
+            return [], None, None
+
         media_entries: list[tuple[list[str], dict]] = []
         best_author = None
         best_body = None
