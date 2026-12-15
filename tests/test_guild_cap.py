@@ -1,7 +1,5 @@
 import asyncio
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from cogs import media
@@ -24,9 +22,15 @@ class MediaBoundaryTests(unittest.IsolatedAsyncioTestCase):
         message.guild.filesize_limit = 100
         message.author.id = 1
         message.author.display_name = "tester"
-        with patch.object(media, "compress_video_to_limit", AsyncMock(return_value=None)):
+        with patch.object(media, "compress_video_to_limit", AsyncMock(return_value=None)) as compress:
             await media.MediaCog.handle_url(cog, message, "https://example.test/post", False)
         message.channel.send.assert_not_awaited()
         message.reply.assert_awaited_once()
         message.reply.return_value.edit.assert_awaited_once()
-        self.assertIn("1", message.reply.return_value.edit.await_args.kwargs["content"])
+        compress.assert_awaited_once()
+        self.assertEqual(compress.await_args.args[1], 85)
+        expected = {
+            template.format(user="tester", limit=1)
+            for pool in media.CAIM_DIALOGUE.values() for template in pool["too_large"]
+        }
+        self.assertIn(message.reply.return_value.edit.await_args.kwargs["content"], expected)
