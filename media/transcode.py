@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from media.process import communicate
+from media.process import communicate, create_process
 from media.urls import IMAGE_EXTS, VIDEO_EXTS  # noqa: F401
 
 logger = logging.getLogger("caim.transcode")
@@ -74,7 +74,7 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
 
 
 async def _run_proc(cmd: list[str], timeout: float = 90.0) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_exec(
+    proc = await create_process(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -99,7 +99,7 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
 
     # 1. Read duration and audio stream presence via ffprobe
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_process(
             ffprobe_bin,
             "-v", "error",
             "-show_entries", "format=duration",

@@ -6,9 +6,55 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from media import transcode as media
+from media import process
 
 
 class SubprocessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_before_creation_returns_handle(self):
+        spawn = asyncio.create_subprocess_exec
+        started = asyncio.Event()
+        release = asyncio.Event()
+        children = []
+
+        async def launch(*args, **kwargs):
+            child = await spawn(*args, **kwargs)
+            children.append(child)
+            started.set()
+            await asyncio.wait_for(release.wait(), 3)
+            return child
+
+        with patch.object(asyncio, "create_subprocess_exec", launch):
+            task = asyncio.create_task(media._run_proc([
+                sys._base_executable, "-c", "import time; time.sleep(8)"
+            ]))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                self.assertIsNotNone(children[0].returncode)
+            finally:
+                release.set()
+                for child in children:
+                    if child.returncode is None:
+                        child.kill()
+                    await asyncio.wait_for(child.wait(), 2)
+
+    async def test_stalled_wait_exhausts_cleanup_budget(self):
+        proc = Mock(returncode=None)
+        proc.communicate = asyncio.Event().wait
+        proc.wait = asyncio.Event().wait
+        self.assertEqual(process.CLEANUP_TIMEOUT, 5)
+        with patch.object(process, "CLEANUP_TIMEOUT", 0.05), self.assertLogs("caim.process", "WARNING"):
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(1) as outer:
+                    await process.communicate(proc, 0.01)
+            self.assertFalse(outer.expired())
+        proc.kill.assert_called_once()
+
     async def test_cancel_reaps_only_the_owned_child(self):
         executable = sys._base_executable
         spawn = asyncio.create_subprocess_exec

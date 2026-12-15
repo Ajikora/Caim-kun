@@ -52,7 +52,7 @@ from media.transcode import (
     optimize_image,
 )
 from media.ui import DELETE_BTN_PREFIX, SourceLinkView, StatusTracker
-from media.process import communicate
+from media.process import communicate, create_process
 from media.urls import (
     BASE_EMBED_FIXER_MAP,
     BILIBILI_DYNAMIC_REGEX,
@@ -365,7 +365,7 @@ class MediaCog(commands.Cog):
             cmd.append("--write-metadata")
         cmd += ["-D", str(target_dir), url]
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -675,7 +675,7 @@ class MediaCog(commands.Cog):
     ) -> tuple[list[tuple[list[str], dict]], str | None, str | None]:
         """Resolves direct media URLs (with fast candidates first), headers, author, and caption."""
         cmd = self._gdl_base_cmd() + ["-J", url]
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -893,7 +893,7 @@ class MediaCog(commands.Cog):
                 str(target_dir),
                 url,
             ]
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_process(
                 *gdl_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -947,7 +947,7 @@ class MediaCog(commands.Cog):
                 yt_cmd += ["--cookies", str(self.cookies_file)]
             yt_cmd.append(url)
 
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_process(
                 *yt_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
