@@ -32,6 +32,13 @@ def _reserve_output(preferred: Path) -> Path:
             candidate = preferred.with_name(f"{preferred.stem}_{number}{preferred.suffix}")
 
 
+def _discard_failed_encode(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove failed encode %s", path, exc_info=True)
+
+
 def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
     """Converts heavy PNGs/oversized images to WebP, or JPEG for ultra-tall images (>16383px)."""
     size = path.stat().st_size
@@ -81,7 +88,7 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
     except (OSError, Image.DecompressionBombError, ValueError) as e:
         logger.warning(f"[Media] Image optimization failed for {path.name}: {e}")
         if out_path is not None:
-            out_path.unlink(missing_ok=True)
+            _discard_failed_encode(out_path)
         return path
 
 
@@ -228,11 +235,11 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
         try:
             rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
         except BaseException:
-            out_path.unlink(missing_ok=True)
+            _discard_failed_encode(out_path)
             raise
         if rc2 != 0:
             logger.info(f"[Media] ffmpeg pass 2 failed: {err2.strip()}")
-            out_path.unlink(missing_ok=True)
+            _discard_failed_encode(out_path)
             return None
 
     if out_path.exists() and 0 < out_path.stat().st_size <= max_bytes:
