@@ -841,17 +841,21 @@ class MediaCog(commands.Cog):
                                         logger.warning(
                                             f"[Media] Aborted download exceeding {MAX_DOWNLOAD_BYTES} bytes for {media_url}"
                                         )
-                                        break
-
-                                    if bytes_written == 0:
+                                    elif bytes_written == 0:
                                         logger.info(
                                             f"[Media] Empty 0-byte response for {media_url}"
                                         )
-                                        break
-
-                                    partial.replace(out_path)
-                                finally:
+                                    else:
+                                        partial.replace(out_path)
+                                except BaseException:
+                                    try:
+                                        partial.unlink(missing_ok=True)
+                                    except OSError:
+                                        logger.warning("Could not remove partial download %s", partial, exc_info=True)
+                                    raise
+                                if oversized or bytes_written == 0:
                                     partial.unlink(missing_ok=True)
+                                    break
 
                                 completed += 1
                                 if total > 4:
