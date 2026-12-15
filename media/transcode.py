@@ -20,6 +20,18 @@ GALLERY_TARGET_FILE_BYTES = int(1.5 * 1024 * 1024)
 DEFAULT_DM_UPLOAD_LIMIT = 19.8 * 1024 * 1024
 
 
+def _reserve_output(preferred: Path) -> Path:
+    candidate = preferred
+    number = 1
+    while True:
+        try:
+            candidate.touch(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            number += 1
+            candidate = preferred.with_name(f"{preferred.stem}_{number}{preferred.suffix}")
+
+
 def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
     """Converts heavy PNGs/oversized images to WebP, or JPEG for ultra-tall images (>16383px)."""
     size = path.stat().st_size
@@ -35,14 +47,15 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
             if use_jpeg:
                 if img.mode != "RGB":
                     img = img.convert("RGB")
-                out_path = path.with_name(f"{path.stem}_opt.jpg")
+                preferred = path.with_name(f"{path.stem}_opt.jpg")
                 scale = min(1.0, 65500 / max_dim)
             else:
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-                out_path = path.with_name(f"{path.stem}_opt.webp")
+                preferred = path.with_name(f"{path.stem}_opt.webp")
                 scale = 1.0
 
+            out_path = _reserve_output(preferred)
             quality = 88
             while True:
                 resized = (
@@ -162,8 +175,6 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
     else:
         vf_filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
-    out_path = src_path.with_name(f"{src_path.stem}_compressed.mp4")
-
     with tempfile.TemporaryDirectory(prefix="caim_pass_") as pass_dir:
         passlog = str(Path(pass_dir) / "ffmpeg2pass")
 
@@ -211,9 +222,14 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             pass2_cmd += ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2"]
         else:
             pass2_cmd += ["-an"]
+        out_path = _reserve_output(src_path.with_name(f"{src_path.stem}_compressed.mp4"))
         pass2_cmd += ["-movflags", "+faststart", str(out_path)]
 
-        rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
+        try:
+            rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
+        except BaseException:
+            out_path.unlink(missing_ok=True)
+            raise
         if rc2 != 0:
             logger.info(f"[Media] ffmpeg pass 2 failed: {err2.strip()}")
             out_path.unlink(missing_ok=True)
