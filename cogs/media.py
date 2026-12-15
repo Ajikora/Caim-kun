@@ -770,9 +770,7 @@ class MediaCog(commands.Cog):
                         continue
 
                     parsed = urlparse(media_url)
-                    suffix = Path(parsed.path).suffix.lower()
-                    if suffix not in MEDIA_EXTS:
-                        suffix = ""
+                    url_suffix = Path(parsed.path).suffix.lower()
 
                     for attempt in range(2):
                         try:
@@ -818,7 +816,8 @@ class MediaCog(commands.Cog):
                                     )
                                     break
 
-                                if not suffix:
+                                suffix = url_suffix
+                                if suffix not in MEDIA_EXTS:
                                     guessed = mimetypes.guess_extension(ctype) or ""
                                     suffix = ".jpg" if guessed == ".jpe" else guessed
                                 if suffix.lower() not in MEDIA_EXTS:

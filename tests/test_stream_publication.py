@@ -8,6 +8,34 @@ from cogs import media
 
 
 class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_uses_the_successful_responses_media_type(self):
+        async def interrupted(size):
+            yield b"partial"
+            raise OSError("interrupted")
+
+        async def complete(size):
+            yield b"complete"
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            cog = Mock(cookies_file=folder / "missing", spec=media.MediaCog)
+            requests = []
+            for content_type, chunks in (("image/jpeg", interrupted), ("image/png", complete)):
+                response = Mock(status=200, headers={"Content-Type": content_type})
+                response.content.iter_chunked = chunks
+                request = MagicMock()
+                request.__aenter__.return_value = response
+                requests.append(request)
+            cog.get_http_session.return_value.get.side_effect = requests
+            with patch.object(asyncio, "sleep", AsyncMock()):
+                result = await media.MediaCog.parallel_download_urls(
+                    cog, [(["https://example.test/clip"], {})], folder, Mock()
+                )
+            expected = folder / "0000.png"
+            self.assertEqual(result, [expected])
+            self.assertEqual(list(folder.iterdir()), [expected])
+            self.assertEqual(expected.read_bytes(), b"complete")
+
     def download(self, folder, chunks):
         cog = Mock(cookies_file=folder / "missing", spec=media.MediaCog)
         response = Mock(status=200, headers={"Content-Type": "image/jpeg"})
