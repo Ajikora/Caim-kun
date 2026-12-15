@@ -29,6 +29,7 @@ _MEDIA_SUBMODULES = (
     "media.dialogue",
     "media.urls",
     "media.captions",
+    "media.process",
     "media.transcode",
     "media.extractors",
     "media.ui",
