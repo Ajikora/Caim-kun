@@ -825,29 +825,33 @@ class MediaCog(commands.Cog):
                                     break
 
                                 out_path = target_dir / f"{idx:04d}{suffix.lower()}"
-                                bytes_written = 0
-                                oversized = False
-                                with out_path.open("wb") as fp:
-                                    async for chunk in resp.content.iter_chunked(65536):
-                                        bytes_written += len(chunk)
-                                        if bytes_written > MAX_DOWNLOAD_BYTES:
-                                            oversized = True
-                                            break
-                                        fp.write(chunk)
+                                partial = out_path.with_suffix(".part")
+                                try:
+                                    bytes_written = 0
+                                    oversized = False
+                                    with partial.open("wb") as fp:
+                                        async for chunk in resp.content.iter_chunked(65536):
+                                            bytes_written += len(chunk)
+                                            if bytes_written > MAX_DOWNLOAD_BYTES:
+                                                oversized = True
+                                                break
+                                            fp.write(chunk)
 
-                                if oversized:
-                                    out_path.unlink(missing_ok=True)
-                                    logger.warning(
-                                        f"[Media] Aborted download exceeding {MAX_DOWNLOAD_BYTES} bytes for {media_url}"
-                                    )
-                                    break
+                                    if oversized:
+                                        logger.warning(
+                                            f"[Media] Aborted download exceeding {MAX_DOWNLOAD_BYTES} bytes for {media_url}"
+                                        )
+                                        break
 
-                                if bytes_written == 0:
-                                    out_path.unlink(missing_ok=True)
-                                    logger.info(
-                                        f"[Media] Empty 0-byte response for {media_url}"
-                                    )
-                                    break
+                                    if bytes_written == 0:
+                                        logger.info(
+                                            f"[Media] Empty 0-byte response for {media_url}"
+                                        )
+                                        break
+
+                                    partial.replace(out_path)
+                                finally:
+                                    partial.unlink(missing_ok=True)
 
                                 completed += 1
                                 if total > 4:
