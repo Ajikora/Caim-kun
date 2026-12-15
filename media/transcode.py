@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from media.process import communicate
 from media.urls import IMAGE_EXTS, VIDEO_EXTS  # noqa: F401
 
 logger = logging.getLogger("caim.transcode")
@@ -79,11 +80,9 @@ async def _run_proc(cmd: list[str], timeout: float = 90.0) -> tuple[int, str]:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await communicate(proc, timeout)
         return proc.returncode or 0, (stderr or stdout).decode("utf-8", errors="ignore")
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
         return -1, "timed out"
 
 
@@ -111,10 +110,8 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            out, _ = await communicate(proc, 15.0)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
         probe = json.loads(out.decode("utf-8", errors="ignore"))
         duration = float((probe.get("format") or {}).get("duration") or 0)

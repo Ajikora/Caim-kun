@@ -52,6 +52,7 @@ from media.transcode import (
     optimize_image,
 )
 from media.ui import DELETE_BTN_PREFIX, SourceLinkView, StatusTracker
+from media.process import communicate
 from media.urls import (
     BASE_EMBED_FIXER_MAP,
     BILIBILI_DYNAMIC_REGEX,
@@ -370,10 +371,8 @@ class MediaCog(commands.Cog):
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=25)
+            await communicate(proc, 25)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
 
         files = [
@@ -682,10 +681,8 @@ class MediaCog(commands.Cog):
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+            stdout, stderr = await communicate(proc, 30)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return [], None, None
 
         if stderr:
@@ -902,10 +899,8 @@ class MediaCog(commands.Cog):
                 stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, gdl_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, gdl_err = await communicate(proc, 120)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Download timed out after 2 minutes.")
 
             files = [
@@ -958,10 +953,8 @@ class MediaCog(commands.Cog):
                 stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, yt_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, yt_err = await communicate(proc, 120)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Video download timed out after 2 minutes.")
 
             if yt_err:
