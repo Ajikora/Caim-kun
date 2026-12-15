@@ -24,7 +24,7 @@ Public embed-fixer domains and link-rewriting bots are great for zero-setup conv
 
 ## Self-Hosting Notes
 
-This repository contains the bot's source code only; personal tokens, cookies, and runtime logs are excluded via `.gitignore`. To run your own instance:
+This repository contains the bot's source code only; personal tokens, cookies, and runtime logs are (obviously) excluded via `.gitignore`. To run your own instance:
 
 1. **System Requirements:** Python 3.11+ and `ffmpeg` / `ffprobe` installed on your system path.
 2. **Discord Bot Setup:** In the [Discord Developer Portal](https://discord.com/developers/applications), enable the **Message Content Intent** under **Bot -> Privileged Gateway Intents** so Caim can detect links and `!` prefix commands.
