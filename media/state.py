@@ -25,6 +25,24 @@ logger = logging.getLogger("caim.state")
 _COOKIE_CACHE: dict[Path, tuple[int, list[tuple[str, str, str]]]] = {}
 
 
+class _ConsoleStream:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        try:
+            return self.stream.write(text)
+        except UnicodeEncodeError as error:
+            encoding = getattr(self.stream, "encoding", None) or error.encoding
+            escaped = text.encode(encoding, "backslashreplace").decode(encoding)
+            return self.stream.write(escaped)
+
+    def flush(self):
+        flush = getattr(self.stream, "flush", None)
+        if flush is not None:
+            flush()
+
+
 def setup_logging() -> logging.Logger:
     """Idempotently configures the root 'caim' logger and discord.py warning file logging."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -58,7 +76,7 @@ def setup_logging() -> logging.Logger:
                 break
 
     if not has_stream:
-        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler = logging.StreamHandler(_ConsoleStream(sys.stdout))
         stream_handler.setFormatter(logging.Formatter("%(message)s"))
         caim_logger.addHandler(stream_handler)
 
