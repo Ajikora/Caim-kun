@@ -406,7 +406,7 @@ class MediaCog(commands.Cog):
         }
         headers = {"User-Agent": DEFAULT_USER_AGENT}
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
@@ -550,7 +550,7 @@ class MediaCog(commands.Cog):
     ) -> bool:
         """Generic cover + metadata embed for nhentai, hitomi, and myreadingmanga via gallery-dl --range 1."""
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
@@ -1127,7 +1127,7 @@ class MediaCog(commands.Cog):
         prompted = False
 
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
