@@ -770,9 +770,7 @@ class MediaCog(commands.Cog):
                         continue
 
                     parsed = urlparse(media_url)
-                    suffix = Path(parsed.path).suffix.lower()
-                    if suffix not in MEDIA_EXTS:
-                        suffix = ""
+                    url_suffix = Path(parsed.path).suffix.lower()
 
                     for attempt in range(2):
                         try:
@@ -818,35 +816,44 @@ class MediaCog(commands.Cog):
                                     )
                                     break
 
-                                if not suffix:
+                                suffix = url_suffix
+                                if suffix not in MEDIA_EXTS:
                                     guessed = mimetypes.guess_extension(ctype) or ""
                                     suffix = ".jpg" if guessed == ".jpe" else guessed
                                 if suffix.lower() not in MEDIA_EXTS:
                                     break
 
                                 out_path = target_dir / f"{idx:04d}{suffix.lower()}"
-                                bytes_written = 0
-                                oversized = False
-                                with out_path.open("wb") as fp:
-                                    async for chunk in resp.content.iter_chunked(65536):
-                                        bytes_written += len(chunk)
-                                        if bytes_written > MAX_DOWNLOAD_BYTES:
-                                            oversized = True
-                                            break
-                                        fp.write(chunk)
+                                partial = out_path.with_suffix(".part")
+                                try:
+                                    bytes_written = 0
+                                    oversized = False
+                                    with partial.open("wb") as fp:
+                                        async for chunk in resp.content.iter_chunked(65536):
+                                            bytes_written += len(chunk)
+                                            if bytes_written > MAX_DOWNLOAD_BYTES:
+                                                oversized = True
+                                                break
+                                            fp.write(chunk)
 
-                                if oversized:
-                                    out_path.unlink(missing_ok=True)
-                                    logger.warning(
-                                        f"[Media] Aborted download exceeding {MAX_DOWNLOAD_BYTES} bytes for {media_url}"
-                                    )
-                                    break
-
-                                if bytes_written == 0:
-                                    out_path.unlink(missing_ok=True)
-                                    logger.info(
-                                        f"[Media] Empty 0-byte response for {media_url}"
-                                    )
+                                    if oversized:
+                                        logger.warning(
+                                            f"[Media] Aborted download exceeding {MAX_DOWNLOAD_BYTES} bytes for {media_url}"
+                                        )
+                                    elif bytes_written == 0:
+                                        logger.info(
+                                            f"[Media] Empty 0-byte response for {media_url}"
+                                        )
+                                    else:
+                                        partial.replace(out_path)
+                                except BaseException:
+                                    try:
+                                        partial.unlink(missing_ok=True)
+                                    except OSError:
+                                        logger.warning("Could not remove partial download %s", partial, exc_info=True)
+                                    raise
+                                if oversized or bytes_written == 0:
+                                    partial.unlink(missing_ok=True)
                                     break
 
                                 completed += 1
