@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from collections import OrderedDict, deque
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
@@ -521,17 +522,11 @@ class MediaCog(commands.Cog):
             )
             if cover_path and cover_path.exists():
                 out_name = f"cover{cover_path.suffix.lower()}"
-                cover_file = discord.File(
-                    str(cover_path),
-                    filename=out_name,
-                    spoiler=is_spoiler,
-                )
-                if is_spoiler:
-                    sent = await message.channel.send(
-                        embed=embed, file=cover_file, view=view
-                    )
-                else:
+                if not is_spoiler:
                     embed.set_image(url=f"attachment://{out_name}")
+                with closing(discord.File(
+                    str(cover_path), filename=out_name, spoiler=is_spoiler
+                )) as cover_file:
                     sent = await message.channel.send(
                         embed=embed, file=cover_file, view=view
                     )
@@ -616,15 +611,11 @@ class MediaCog(commands.Cog):
             )
             if cover_path and cover_path.exists():
                 out_name = f"cover{cover_path.suffix.lower()}"
-                cover_file = discord.File(
-                    str(cover_path), filename=out_name, spoiler=is_spoiler
-                )
-                if is_spoiler:
-                    sent = await message.channel.send(
-                        embed=embed, file=cover_file, view=view
-                    )
-                else:
+                if not is_spoiler:
                     embed.set_image(url=f"attachment://{out_name}")
+                with closing(discord.File(
+                    str(cover_path), filename=out_name, spoiler=is_spoiler
+                )) as cover_file:
                     sent = await message.channel.send(
                         embed=embed, file=cover_file, view=view
                     )
@@ -1440,13 +1431,15 @@ class MediaCog(commands.Cog):
                             force=True,
                         )
                     t_up = time.monotonic()
-                    discord_files = [
-                        discord.File(str(path), spoiler=is_spoiler) for path in batch
-                    ]
-                    sent = await message.channel.send(
-                        files=discord_files,
-                        suppress_embeds=True,
-                    )
+                    with ExitStack() as attachments:
+                        discord_files = [
+                            attachments.enter_context(closing(discord.File(str(path), spoiler=is_spoiler)))
+                            for path in batch
+                        ]
+                        sent = await message.channel.send(
+                            files=discord_files,
+                            suppress_embeds=True,
+                        )
                     await self.record_bot_message(message.id, sent)
                     batch_msg_ids.append(sent.id)
                     logger.info(
