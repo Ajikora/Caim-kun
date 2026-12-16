@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -89,7 +90,12 @@ async def _run_proc(cmd: list[str], timeout: float = 90.0) -> tuple[int, str]:
 
 async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None:
     """Compresses an oversized video into a Discord-friendly H.264 MP4 under max_bytes."""
-    if not src_path.exists() or src_path.stat().st_size <= max_bytes:
+    if not src_path.is_file():
+        return None
+    size = src_path.stat().st_size
+    if not size:
+        return None
+    if size <= max_bytes:
         return src_path
 
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -116,6 +122,8 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             proc.kill()
             await proc.wait()
             return None
+        if proc.returncode != 0:
+            return None
         probe = json.loads(out.decode("utf-8", errors="ignore"))
         duration = float((probe.get("format") or {}).get("duration") or 0)
         streams = probe.get("streams") or []
@@ -126,11 +134,13 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
         return None
 
     # Skip very long videos so the bot doesn't tie up CPU trying to cram a movie into 20 MB
-    if duration <= 0 or duration > 600:
+    if not 0 < duration <= 600:
         return None
 
     # 2. Calculate target video + audio bitrates (reserve ~8% for MP4 container overhead)
     total_kbps = (max_bytes * 8 * 0.92) / (duration * 1000.0)
+    if not math.isfinite(total_kbps):
+        return None
     if not has_audio:
         audio_kbps = 0
     elif total_kbps >= 1200:
