@@ -406,7 +406,7 @@ class MediaCog(commands.Cog):
         }
         headers = {"User-Agent": DEFAULT_USER_AGENT}
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
@@ -499,13 +499,19 @@ class MediaCog(commands.Cog):
                             timeout=timeout,
                         ) as t_resp:
                             if t_resp.status == 200:
-                                raw = await t_resp.read()
-                                if raw:
-                                    suffix = Path(urlparse(cand).path).suffix.lower()
-                                    ext = suffix if suffix in IMAGE_EXTS else ".jpg"
-                                    cover_path = tmp_path / f"cover{ext}"
-                                    cover_path.write_bytes(raw)
-                                    break
+                                raw = bytearray()
+                                async for chunk in t_resp.content.iter_chunked(65536):
+                                    if len(raw) + len(chunk) > max_file_bytes:
+                                        break
+                                    raw.extend(chunk)
+                                else:
+                                    if raw:
+                                        suffix = Path(urlparse(cand).path).suffix.lower()
+                                        ext = suffix if suffix in IMAGE_EXTS else ".jpg"
+                                        candidate_path = tmp_path / f"cover{ext}"
+                                        candidate_path.write_bytes(raw)
+                                        cover_path = candidate_path
+                                        break
                     except Exception:
                         continue
 
@@ -550,7 +556,7 @@ class MediaCog(commands.Cog):
     ) -> bool:
         """Generic cover + metadata embed for nhentai, hitomi, and myreadingmanga via gallery-dl --range 1."""
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
@@ -1127,7 +1133,7 @@ class MediaCog(commands.Cog):
         prompted = False
 
         guild_limit = (
-            max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
+            message.guild.filesize_limit
             if message.guild
             else DEFAULT_DM_UPLOAD_LIMIT
         )
