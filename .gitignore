@@ -1,4 +1,5 @@
 .env
+GEMINI.md
 venv/
 config/cookies.txt
 config/gallery-dl.json

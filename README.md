@@ -1,6 +1,6 @@
 # Caim-kun
 
-A Discord media-embedding bot themed after [**Caim**](https://gbf.wiki/Caim) from *Granblue Fantasy* (The cutest boy in all the skies! ( ◡̀  ̫ ◡́) ✧). Built with `discord.py`, `gallery-dl`, `yt-dlp`, and `ffmpeg`.
+A Discord media-embedding bot themed after [**Caim**](https://gbf.wiki/Caim) from *Granblue Fantasy* (The cutest boy in all the skies! ( ◡̀  ̫ ◡́) ✧). Built with `discord.py`, `gallery-dl`, `yt-dlp`, `ffmpeg`, and `shazamio`.
 
 Inspired by BeatButton's [beattie](https://github.com/BeatButton/beattie) bot [In loving memory of a really good discord bot (｡•́︿•̀｡)].
 
@@ -11,6 +11,7 @@ Inspired by BeatButton's [beattie](https://github.com/BeatButton/beattie) bot [I
 * **Smart Compression & Galleries:** Converts heavy PNGs to WebP/JPEG, compresses oversized videos via `ffmpeg` to fit the server's upload cap, and asks for confirmation before uploading galleries larger than 10 files.
 * **Captions, Quotes & Translations:** Preserves post captions, quoted/replied tweets, and spoiler tags (`||link||`), and automatically translates non-English captions to English.
 * **Doujinshi Metadata Cards:** Posts clean cover and tag embeds (with mirror/search links) for E-Hentai, ExHentai, nhentai, Hitomi, and MyReadingManga instead of failing to embed, embedding a generic link preview, or flooding Discord channels with every page if you are using a standard link-embedder.
+* **Sauce & Song Lookup:** Lost the artist behind a piece of fanart or heard a banger in a TikTok clip? Use `/sauce` / `!sauce` (or right-click `Apps -> Find Sauce`) for SauceNAO + reverse-search buttons, or `/song` / `!song` (`Apps -> Find Song`) to Shazam the track right from the video or audio clip.
 * **Persistent Controls & Persona:** Includes a `🗑️` delete button that works even after bot restarts, plus fun little Caim-themed status updates, greetings (`/hi` or `@Caim-kun`), and admin controls.
 
 ## Why Self-Host Native Uploads Instead of Link-Swapping Fixers?
