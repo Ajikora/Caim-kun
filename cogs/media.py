@@ -52,6 +52,7 @@ from media.transcode import (
     optimize_image,
 )
 from media.ui import DELETE_BTN_PREFIX, SourceLinkView, StatusTracker
+from media.process import communicate, create_process
 from media.urls import (
     BASE_EMBED_FIXER_MAP,
     BILIBILI_DYNAMIC_REGEX,
@@ -364,16 +365,14 @@ class MediaCog(commands.Cog):
             cmd.append("--write-metadata")
         cmd += ["-D", str(target_dir), url]
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=25)
+            await communicate(proc, 25)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
 
         files = [
@@ -676,16 +675,14 @@ class MediaCog(commands.Cog):
     ) -> tuple[list[tuple[list[str], dict]], str | None, str | None]:
         """Resolves direct media URLs (with fast candidates first), headers, author, and caption."""
         cmd = self._gdl_base_cmd() + ["-J", url]
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+            stdout, stderr = await communicate(proc, 30)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return [], None, None
 
         if stderr:
@@ -896,16 +893,14 @@ class MediaCog(commands.Cog):
                 str(target_dir),
                 url,
             ]
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_process(
                 *gdl_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, gdl_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, gdl_err = await communicate(proc, 120)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Download timed out after 2 minutes.")
 
             files = [
@@ -952,16 +947,14 @@ class MediaCog(commands.Cog):
                 yt_cmd += ["--cookies", str(self.cookies_file)]
             yt_cmd.append(url)
 
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_process(
                 *yt_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, yt_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, yt_err = await communicate(proc, 120)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Video download timed out after 2 minutes.")
 
             if yt_err:
