@@ -891,6 +891,8 @@ class MediaCog(commands.Cog):
             gdl_cmd = self._gdl_base_cmd() + [
                 "--filesize-max",
                 "150M",
+                "--ugoira",
+                "mp4",
                 "--write-metadata",
                 "-D",
                 str(target_dir),

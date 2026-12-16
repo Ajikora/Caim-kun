@@ -151,8 +151,8 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
     if section == "sauce":
         if is_happy:
             embed = discord.Embed(
-                title="Sauce Lookup Commands",
-                description="Trying to track down an artist? Leave it to me! Works in both servers and DMs.",
+                title="Sauce & Song Lookup Commands",
+                description="Trying to track down an artist or a catchy song? Leave it to me! Works in both servers and DMs.",
             )
             embed.add_field(
                 name="`/sauce` or `!sauce`",
@@ -167,10 +167,15 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
                 value="Right-click (or long-press on mobile) any message with an image and pick **Find Sauce** for a private lookup only you can see. (ﾉ´ヮ´)ﾉ",
                 inline=False,
             )
+            embed.add_field(
+                name="`/song`, `!song`, or `Apps -> Find Song`",
+                value="Pass a video/audio file or link (or right-click a video message) and I'll listen to it with Shazam to tell you what song is playing! ٩(ˊᗜˋ)و",
+                inline=False,
+            )
         else:
             embed = discord.Embed(
-                title="Sauce Lookup Commands",
-                description="Lost the source to an image? Fine, I'll look it up. Works in servers and DMs.",
+                title="Sauce & Song Lookup Commands",
+                description="Lost the source to an image or song? Fine, I'll look it up. Works in servers and DMs.",
             )
             embed.add_field(
                 name="`/sauce` or `!sauce`",
@@ -183,6 +188,11 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
             embed.add_field(
                 name="Right-Click: `Apps -> Find Sauce`",
                 value="Right-click (or long-press on mobile) any message with an image and hit **Find Sauce** for a private result. No need to clutter chat.",
+                inline=False,
+            )
+            embed.add_field(
+                name="`/song`, `!song`, or `Apps -> Find Song`",
+                value="Give me a video/audio clip or link (or right-click a video) and I'll Shazam the track for you. (¬_¬)",
                 inline=False,
             )
         return embed
@@ -645,7 +655,7 @@ class AdminCog(commands.Cog):
     async def reload_cogs(
         self,
         ctx: commands.Context,
-        cog_name: Optional[Literal["media", "sauce", "admin"]] = None,
+        cog_name: Optional[Literal["media", "sauce", "song", "admin"]] = None,
     ):
         """Reloads one cog (/reload media) or all cogs (/reload)."""
         cogs_dir = Path("cogs")

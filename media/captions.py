@@ -260,20 +260,26 @@ def format_author_link(author: str | None, url: str) -> str:
     return f"[{safe_label}](<{url}>)"
 
 
-def format_italic_quote(handle: str | None, text: str) -> list[str]:
-    """Formats a quoted or replied-to tweet in italics with a leading arrow."""
-    prefix = f"↳ @{handle} - " if handle else "↳ "
+def format_italic_quote(
+    handle: str | None, text: str, as_blockquote: bool = False
+) -> list[str]:
+    """Formats a quoted or replied-to parent tweet with a clear indicator and italics."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return []
 
-    formatted: list[str] = []
-    for i, line in enumerate(lines):
+    if as_blockquote:
+        header = f"-# 💬 @{handle}" if handle else "-# 💬 Quoted post"
+    else:
+        header = f"💬 @{handle}" if handle else "💬 Quoted post"
+
+    formatted: list[str] = [header]
+    for line in lines:
         safe_line = line.replace("*", r"\*")
-        if i == 0:
-            formatted.append(f"{prefix}*{safe_line}*")
-        else:
-            formatted.append(f"*{safe_line}*")
+        formatted.append(f"*{safe_line}*")
+
+    if as_blockquote:
+        return [f"> {ln}" for ln in formatted]
     return formatted
 
 
@@ -369,35 +375,56 @@ def format_post_header(
     preview_urls: list[str] = []
     block_lines: list[str] = []
 
+    has_ref = bool(ref_body)
+    use_quote_card = has_ref and not is_spoiler
+
     if ref_body:
         clean_ref, ref_previews = format_caption_links(ref_body)
         for u in ref_previews:
             if u not in preview_urls:
                 preview_urls.append(u)
-        block_lines.extend(format_italic_quote(ref_author, clean_ref))
+        block_lines.extend(
+            format_italic_quote(ref_author, clean_ref, as_blockquote=use_quote_card)
+        )
 
     if body:
         formatted_body, body_previews = format_caption_links(body)
         for u in body_previews:
             if u not in preview_urls:
                 preview_urls.append(u)
-        block_lines.extend(formatted_body.splitlines())
+        body_lines = formatted_body.splitlines()
+        if has_ref and body_lines:
+            body_lines[0] = f"↳ {body_lines[0]}"
+        if block_lines and not use_quote_card:
+            block_lines.append("")
+        block_lines.extend(body_lines)
 
     if translation or ref_translation:
+        if has_ref and block_lines and not use_quote_card:
+            block_lines.append("")
         block_lines.append(os.getenv("TRANSLATE_EMOJI") or TRANSLATE_EMOJI)
+        tl_has_ref = False
         if ref_body:
             tl_ref = ref_translation or PLAIN_URL_REGEX.sub("", ref_body).strip()
             if tl_ref:
-                block_lines.extend(format_italic_quote(ref_author, tl_ref))
+                block_lines.extend(
+                    format_italic_quote(ref_author, tl_ref, as_blockquote=use_quote_card)
+                )
+                tl_has_ref = True
         if body:
             tl_body = translation or PLAIN_URL_REGEX.sub("", body).strip()
             if tl_body:
-                block_lines.extend(tl_body.splitlines())
+                tl_lines = tl_body.splitlines()
+                if tl_has_ref and tl_lines:
+                    tl_lines[0] = f"↳ {tl_lines[0]}"
+                if tl_has_ref and not use_quote_card:
+                    block_lines.append("")
+                block_lines.extend(tl_lines)
 
     if block_lines:
         body_text = "\n".join(block_lines).strip()
         if body_text:
-            if is_spoiler:
+            if is_spoiler or has_ref:
                 parts.append(body_text)
             else:
                 parts.append(f">>> {body_text}")

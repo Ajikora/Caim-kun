@@ -165,9 +165,67 @@ SAUCE_DIALOGUE = {
     },
 }
 
+SONG_DIALOGUE = {
+    "happy": {
+        "no_media_cmd": [
+            "Hi! Reply to a video or audio clip with `!song`, or pass a link/file to `/song`, {user}! (・ω・)ノ",
+            "Huh? I don't hear anything to listen to, {user}! Attach a clip or drop a video link so I can identify it! ( •᷄‎ࡇ•᷅ )",
+            "Give me a video, audio file, or link to listen to first, {user}! Hanged Man can't hum it for me! ( •̯́ ₃ •̯̀)",
+        ],
+        "no_media_ctx": [
+            "Oops, I couldn't find any video or audio on that message, {user}! (˶˃⤙˂˶)",
+            "There's nothing to listen to on that message! Try right-clicking a video or audio clip instead, {user}. (´･ω･)",
+            "Wait, that message is totally silent! Point me at a video or song link, {user}! (˶╹ˎ╹˶) ? ",
+        ],
+        "found": [
+            "Aha! I know this one, {user}! My ears didn't fail me! ٩(ˊᗜˋ)و",
+            "Got it, {user}! Hanged Man won't admit it, but he was nodding along to this track, hehe! ٩(^ᗜ^ )و ´-",
+            "Found the song for you, {user}! Pretty good taste! ( ◡̀  ̫ ◡́) ✧",
+        ],
+        "no_match": [
+            "Aww, I listened really closely, {user}, but I couldn't recognize this track... (；´Д｀)",
+            "Sorry, my simulations brought up no matches, {user}! It might be an original sound, remix, or too short. (っ-ᯅ-ς)",
+            "Sorry {user}, I couldn't match the audio on that one! Maybe it's sped up or pitched differently? (•́ ᴖ •̀)",
+        ],
+        "error": [
+            "Uh oh, I ran into trouble pulling the audio from that clip, {user}! (；´Д｀)",
+            "Aww, I couldn't grab the sound from that link. Hanged Man, what did you mess with?! (⸝⸝๑﹏๑⸝⸝)",
+            "Something went wrong while trying to listen to that file, {user}. Sorry! (｡•́︿•̀｡)",
+        ],
+    },
+    "blunt": {
+        "no_media_cmd": [
+            "Sigh... Give me a video, audio file, or link to analyze, {user}. I can't identify silence. ( •̀⤙•́ )",
+            "There's no audio here, {user}. Reply to a clip with `!song` or attach one to `/song`. ( ￣っ￣)",
+            "Nothing to listen to. Don't make me guess what's playing in your head, {user}. (¬_¬)",
+        ],
+        "no_media_ctx": [
+            "That message doesn't have any video or audio on it, {user}. Don't be dumb. (눈_눈)",
+            "Hmph. No sound found on that message. Right-click an actual video next time, {user}. (≖_≖)",
+            "Sigh... I can't listen to plain text, {user}. Pick a message with audio or a video link. (¬⤙¬ )",
+        ],
+        "found": [
+            "Found it. That wasn't even hard, {user}. (˵ ¬ᴗ¬˵)",
+            "Here's your song, {user}. Hanged Man won't stop humming it now, so thanks for that. (¬_¬)",
+            "Matched it on the first pass, {user}. You're welcome. ദ്ദി( ˘̀ ֊ ˘́)",
+        ],
+        "no_match": [
+            "Whoops, I drew a blank, {user}. Probably a weird remix, too much talking, or an original sound. (ㅍ _ㅍ)",
+            "I didn't find a match, {user}. My simulations can't identify a muffled 2-second clip. (¬⤙¬)",
+            "Nothing came up on my end, {user}. You're on your own for this one. (¬⤙¬ )",
+        ],
+        "error": [
+            "I Couldn't extract the audio from that clip, {user}. What a waste of time. (ー_ー;)",
+            "Something broke while pulling the audio, {user}. Don't look at me, blame the source link! (๑·̀ᗝ·́)૭",
+            "Sigh... Audio extraction failed, {user}. Make sure the clip actually has sound. (￣ヘ￣)",
+        ],
+    },
+}
+
 DIALOGUE_POOLS = {
     "media": CAIM_DIALOGUE,
     "sauce": SAUCE_DIALOGUE,
+    "song": SONG_DIALOGUE,
 }
 
 
@@ -181,4 +239,10 @@ def get_caim_line(mode: str, event: str, **kwargs) -> str:
 def get_sauce_line(mode: str, event: str, user: str) -> str:
     """Picks a line from Caim's sauce lookup dialogue pool."""
     pool = SAUCE_DIALOGUE.get(mode, SAUCE_DIALOGUE["happy"])[event]
+    return random.choice(pool).format(user=user)
+
+
+def get_song_line(mode: str, event: str, user: str) -> str:
+    """Picks a line from Caim's song recognition dialogue pool."""
+    pool = SONG_DIALOGUE.get(mode, SONG_DIALOGUE["happy"])[event]
     return random.choice(pool).format(user=user)

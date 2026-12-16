@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+from cogs.song import parse_shazam_result
 from media.captions import (
     clean_caption_text,
     format_author_link,
@@ -12,7 +13,7 @@ from media.captions import (
     looks_english,
     wrap_spoiler,
 )
-from media.dialogue import CAIM_DIALOGUE, DIALOGUE_POOLS
+from media.dialogue import CAIM_DIALOGUE, DIALOGUE_POOLS, SONG_DIALOGUE
 from media.state import load_cookies_for_host
 from media.ui import DELETE_BTN_PREFIX, StatusTracker, _build_delete_custom_id, _to_b36
 from media.urls import (
@@ -144,8 +145,60 @@ class TestCaptionsAndDialogue(unittest.TestCase):
         self.assertFalse(looks_english("新作イラストを描きました！"))
         self.assertFalse(looks_english("Muchas gracias por el apoyo hoy"))
 
+    def test_format_qrt_blockquote_separation(self):
+        header, _ = format_post_header(
+            author="MainUser (@main)",
+            body="Main tweet commentary",
+            url="https://x.com/main/status/2",
+            ref_author="lizkimtweets",
+            ref_body="Quoted parent text",
+        )
+        self.assertIn("> -# 💬 @lizkimtweets\n> *Quoted parent text*\n↳ Main tweet commentary", header)
+        self.assertNotIn(">>> ", header)
+
+        spoiler_header, _ = format_post_header(
+            author="MainUser (@main)",
+            body="Main tweet commentary",
+            url="https://x.com/main/status/2",
+            ref_author="lizkimtweets",
+            ref_body="Quoted parent text",
+            is_spoiler=True,
+        )
+        self.assertIn("💬 @lizkimtweets\n*Quoted parent text*\n\n↳ Main tweet commentary", spoiler_header)
+
+    def test_parse_shazam_result(self):
+        sample = {
+            "track": {
+                "title": "Test Song",
+                "subtitle": "Test Artist",
+                "url": "https://www.shazam.com/track/123",
+                "images": {"coverart": "https://example.com/cover.jpg"},
+                "genres": {"primary": "J-Pop"},
+                "sections": [
+                    {
+                        "type": "SONG",
+                        "metadata": [
+                            {"title": "Album", "text": "Test Album"},
+                            {"title": "Released", "text": "2026"},
+                        ],
+                    }
+                ],
+            }
+        }
+        parsed = parse_shazam_result(sample)
+        self.assertEqual(parsed["title"], "Test Song")
+        self.assertEqual(parsed["artist"], "Test Artist")
+        self.assertEqual(parsed["album"], "Test Album")
+        self.assertEqual(parsed["released"], "2026")
+        self.assertEqual(parsed["genre"], "J-Pop")
+        self.assertIsNone(parse_shazam_result({}))
+
     def test_dialogue_pools_and_typo_fix(self):
         self.assertIn("just drop a link whenever you're ready!", CAIM_DIALOGUE["happy"]["greet"][3])
+        self.assertIn("song", DIALOGUE_POOLS)
+        for mode in ("happy", "blunt"):
+            for event, lines in SONG_DIALOGUE[mode].items():
+                self.assertEqual(len(lines), 3, f"song/{mode}/{event}")
         for cog_name, modes in DIALOGUE_POOLS.items():
             self.assertIn("happy", modes, cog_name)
             self.assertIn("blunt", modes, cog_name)
