@@ -10,12 +10,14 @@ import tempfile
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
+from typing import Literal, Optional
 from urllib.parse import quote_plus, urlparse
 
 import aiohttp
 import discord
 import gallery_dl.config
 import gallery_dl.extractor
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from media.captions import (
@@ -23,7 +25,7 @@ from media.captions import (
     expand_short_urls,
     extract_metadata_from_dir,
     format_post_header,
-    translate_to_english,
+    resolve_english_translation,
     wrap_spoiler,
 )
 from media.dialogue import CAIM_DIALOGUE, get_caim_line
@@ -32,17 +34,26 @@ from media.extractors import (
     check_public_ehentai_mirror,
     fetch_bilibili_dynamic_fallback,
     fetch_rednote_fallback,
-    fetch_twitter_details,
+    fetch_twitter_post,
 )
 from media.state import (
     COOKIES_FILE,
     DEFAULT_USER_AGENT,
     GDL_CONFIG_FILE,
+    GUILD_SETTINGS_FILE,
     IGNORED_CHANNELS_FILE,
     MAINTENANCE_FILE,
+    USER_PREFS_FILE,
+    get_guild_autoembed_policy,
+    get_guild_caption_position,
+    is_user_platform_enabled,
     load_cookies_for_host,
+    load_guild_settings,
     load_ignored_channels,
     load_json_file,
+    load_user_prefs,
+    save_user_prefs,
+    set_user_platform_enabled,
 )
 from media.transcode import (
     DEFAULT_DM_UPLOAD_LIMIT,
@@ -51,7 +62,7 @@ from media.transcode import (
     compress_video_to_limit,
     optimize_image,
 )
-from media.ui import DELETE_BTN_PREFIX, SourceLinkView, StatusTracker
+from media.ui import DELETE_BTN_PREFIX, EmbedPrefsView, SourceLinkView, StatusTracker
 from media.urls import (
     BASE_EMBED_FIXER_MAP,
     BILIBILI_DYNAMIC_REGEX,
@@ -64,12 +75,17 @@ from media.urls import (
     IGNORED_DOMAINS,
     IMAGE_EXTS,
     MEDIA_EXTS,
+    PLATFORM_LABELS,
+    SUPPORTED_PLATFORMS,
     TWITTER_STATUS_REGEX,
     URL_REGEX,
     VIDEO_EXTS,
+    classify_platform,
     clean_doujin_search_query,
     clean_extracted_url,
+    extract_url_matches,
     host_matches,
+    is_safe_public_url,
     natural_sort_key,
     normalize_url,
     parse_fixers_markdown,
@@ -91,6 +107,12 @@ class MediaCog(commands.Cog):
         self.maintenance_file = MAINTENANCE_FILE
         self.ignored_channels_file = IGNORED_CHANNELS_FILE
         self.ignored_channels: set[int] = load_ignored_channels()
+        self.user_prefs_file = USER_PREFS_FILE
+        self.user_prefs: dict[int, set[str]] = load_user_prefs(self.user_prefs_file)
+        self.guild_settings_file = GUILD_SETTINGS_FILE
+        self.guild_settings: dict[int, dict[str, str]] = load_guild_settings(
+            self.guild_settings_file
+        )
         self.sent_messages: OrderedDict[int, tuple[int, list[int]]] = OrderedDict()
         self.deleted_sources: deque[int] = deque(maxlen=200)
         self.download_semaphore = asyncio.Semaphore(2)
@@ -99,6 +121,8 @@ class MediaCog(commands.Cog):
         self.greet_cooldowns: dict[int, float] = {}
         self._greet_bag: list[str] = []
         self._last_greet: str | None = None
+        self._on_demand_bag: list[tuple[str, str]] = []
+        self._last_on_demand: tuple[str, str] | None = None
         self._own_session: aiohttp.ClientSession | None = None
 
         if self.gdl_config.exists() and self.gdl_config.stat().st_size > 2:
@@ -110,6 +134,16 @@ class MediaCog(commands.Cog):
         cached_fixers = load_json_file(FIXERS_CACHE_FILE, {})
         if isinstance(cached_fixers, dict):
             EMBED_FIXER_MAP.update(cached_fixers)
+
+        self.embed_ctx_menu = app_commands.ContextMenu(
+            name="Embed Media",
+            callback=self.embed_media_context,
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+            allowed_contexts=app_commands.AppCommandContext(
+                guild=True, dm_channel=True, private_channel=True
+            ),
+        )
+        self.bot.tree.add_command(self.embed_ctx_menu)
         self.sync_fixers_task.start()
 
     def get_http_session(self) -> aiohttp.ClientSession:
@@ -129,6 +163,9 @@ class MediaCog(commands.Cog):
         return list(entry[1]) if entry else []
 
     async def cog_unload(self):
+        self.bot.tree.remove_command(
+            self.embed_ctx_menu.name, type=self.embed_ctx_menu.type
+        )
         self.sync_fixers_task.cancel()
         if self._own_session is not None and not self._own_session.closed:
             await self._own_session.close()
@@ -318,40 +355,41 @@ class MediaCog(commands.Cog):
             cmd += ["--cookies", str(self.cookies_file)]
         return cmd
 
-    def extract_matching_urls(self, content: str) -> list[tuple[str, bool]]:
+    def _is_supported_normalized_url(self, normalized: str) -> bool:
+        host = urlparse(normalized).netloc.lower()
+        if any(host == d or host.endswith(f".{d}") for d in IGNORED_DOMAINS):
+            return False
+
+        is_extra = any(host == d or host.endswith(f".{d}") for d in EXTRA_DOMAINS)
+        if is_extra:
+            return True
+        try:
+            return gallery_dl.extractor.find(normalized) is not None
+        except Exception:
+            return False
+
+    def extract_matching_urls(
+        self,
+        content: str,
+        user_id: int | None = None,
+        bypass_user_prefs: bool = False,
+    ) -> list[tuple[str, bool]]:
         matches: list[tuple[str, bool]] = []
         seen: set[str] = set()
-        for left_bracket, url, right_bracket in URL_REGEX.findall(content):
-            if left_bracket == "<" and right_bracket == ">":
-                continue
-
-            clean_url = clean_extracted_url(url)
-            if not clean_url:
-                continue
+        for clean_url, is_spoiler in extract_url_matches(content):
             normalized = normalize_url(clean_url)
-            host = urlparse(normalized).netloc.lower()
-
-            if any(host == d or host.endswith(f".{d}") for d in IGNORED_DOMAINS):
-                continue
-
-            is_extra = any(host == d or host.endswith(f".{d}") for d in EXTRA_DOMAINS)
-            is_gdl = False
-            if not is_extra:
-                try:
-                    is_gdl = gallery_dl.extractor.find(normalized) is not None
-                except Exception:
-                    is_gdl = False
-
-            if not (is_extra or is_gdl):
+            if not self._is_supported_normalized_url(normalized):
                 continue
 
             if normalized in seen:
                 continue
             seen.add(normalized)
 
-            is_spoiler = bool(
-                re.search(rf"\|\|[^|]*{re.escape(clean_url)}[^|]*\|\|", content)
-            )
+            if user_id is not None and not bypass_user_prefs:
+                platform = classify_platform(normalized)
+                if not is_user_platform_enabled(self.user_prefs, user_id, platform):
+                    continue
+
             matches.append((normalized, is_spoiler))
         return matches
 
@@ -396,8 +434,15 @@ class MediaCog(commands.Cog):
         gid: str,
         token: str,
         is_spoiler: bool,
+        *,
+        synthetic_source: bool = False,
+        delete_user_id: int | None = None,
     ):
         """Posts a cover + metadata embed using E-Hentai's gdata API, plus a public mirror or alternative link."""
+        effective_author_id = (
+            delete_user_id if delete_user_id is not None else message.author.id
+        )
+        effective_source_id = 0 if synthetic_source else message.id
         api_url = "https://api.e-hentai.org/api.php"
         payload = {
             "method": "gdata",
@@ -509,14 +554,14 @@ class MediaCog(commands.Cog):
                     except Exception:
                         continue
 
-            if message.id in self.deleted_sources:
+            if not synthetic_source and message.id in self.deleted_sources:
                 return
 
             view = SourceLinkView(
                 url,
                 extra_buttons=extra_buttons,
-                author_id=message.author.id,
-                source_msg_id=message.id,
+                author_id=effective_author_id,
+                source_msg_id=effective_source_id,
                 cog=self,
             )
             if cover_path and cover_path.exists():
@@ -538,17 +583,29 @@ class MediaCog(commands.Cog):
             else:
                 sent = await message.channel.send(embed=embed, view=view)
 
-            await self.record_bot_message(message.id, sent)
+            if not synthetic_source:
+                await self.record_bot_message(message.id, sent)
 
-        try:
-            await message.edit(suppress=True)
-        except discord.HTTPException:
-            pass
+        if not synthetic_source:
+            try:
+                await message.edit(suppress=True)
+            except discord.HTTPException:
+                pass
 
     async def handle_doujinshi_cover(
-        self, message: discord.Message, url: str, is_spoiler: bool
+        self,
+        message: discord.Message,
+        url: str,
+        is_spoiler: bool,
+        *,
+        synthetic_source: bool = False,
+        delete_user_id: int | None = None,
     ) -> bool:
         """Generic cover + metadata embed for nhentai, hitomi, and myreadingmanga via gallery-dl --range 1."""
+        effective_author_id = (
+            delete_user_id if delete_user_id is not None else message.author.id
+        )
+        effective_source_id = 0 if synthetic_source else message.id
         guild_limit = (
             max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
             if message.guild
@@ -573,7 +630,7 @@ class MediaCog(commands.Cog):
             if not cover_path and not meta:
                 return False
 
-            if message.id in self.deleted_sources:
+            if not synthetic_source and message.id in self.deleted_sources:
                 return True
 
             title = str(meta.get("title") or meta.get("title_en") or "Gallery")
@@ -610,8 +667,8 @@ class MediaCog(commands.Cog):
 
             view = SourceLinkView(
                 url,
-                author_id=message.author.id,
-                source_msg_id=message.id,
+                author_id=effective_author_id,
+                source_msg_id=effective_source_id,
                 cog=self,
             )
             if cover_path and cover_path.exists():
@@ -631,12 +688,14 @@ class MediaCog(commands.Cog):
             else:
                 sent = await message.channel.send(embed=embed, view=view)
 
-            await self.record_bot_message(message.id, sent)
+            if not synthetic_source:
+                await self.record_bot_message(message.id, sent)
 
-        try:
-            await message.edit(suppress=True)
-        except discord.HTTPException:
-            pass
+        if not synthetic_source:
+            try:
+                await message.edit(suppress=True)
+            except discord.HTTPException:
+                pass
         return True
 
     async def post_bilibili_embed_fallback(
@@ -645,17 +704,26 @@ class MediaCog(commands.Cog):
         url: str,
         is_spoiler: bool,
         tracker: StatusTracker,
+        *,
+        synthetic_source: bool = False,
+        delete_user_id: int | None = None,
     ) -> bool:
         """Posts a playable vxbilibili/fxbilibili link when direct Bilibili download is blocked or too large."""
+        effective_author_id = (
+            delete_user_id if delete_user_id is not None else message.author.id
+        )
+        effective_source_id = 0 if synthetic_source else message.id
         embed_url = to_bilibili_embed_url(url)
-        if not embed_url or message.id in self.deleted_sources:
+        if not embed_url or (
+            not synthetic_source and message.id in self.deleted_sources
+        ):
             return False
 
         content = f"||{embed_url}||" if is_spoiler else f"[Bilibili]({embed_url})"
         view = SourceLinkView(
             url,
-            author_id=message.author.id,
-            source_msg_id=message.id,
+            author_id=effective_author_id,
+            source_msg_id=effective_source_id,
             cog=self,
         )
         sent = await message.channel.send(
@@ -663,11 +731,12 @@ class MediaCog(commands.Cog):
             view=view,
             suppress_embeds=False,
         )
-        await self.record_bot_message(message.id, sent)
-        try:
-            await message.edit(suppress=True)
-        except discord.HTTPException:
-            pass
+        if not synthetic_source:
+            await self.record_bot_message(message.id, sent)
+            try:
+                await message.edit(suppress=True)
+            except discord.HTTPException:
+                pass
         await tracker.delete()
         return True
 
@@ -981,20 +1050,33 @@ class MediaCog(commands.Cog):
         return sorted(files, key=natural_sort_key), author, body
 
     async def prompt_large_upload(
-        self, message: discord.Message, count: int, mode: str, user_name: str
+        self,
+        message: discord.Message,
+        count: int,
+        mode: str,
+        user_name: str,
+        *,
+        synthetic_source: bool = False,
+        author_id: int | None = None,
     ) -> tuple[bool, discord.Message]:
         from media.ui import ConfirmUploadView
 
+        effective_author_id = (
+            author_id if author_id is not None else message.author.id
+        )
         deadline_ts = int(time.time()) + 30
         deadline_str = f"<t:{deadline_ts}:R>"
-        view = ConfirmUploadView(message.author.id, count, mode, user_name)
+        view = ConfirmUploadView(effective_author_id, count, mode, user_name)
         prompt_text = get_caim_line(
             mode, "prompt", count=count, deadline=deadline_str, user=user_name
         )
-        prompt_msg = await message.reply(
-            prompt_text, view=view, mention_author=False
-        )
-        await self.record_bot_message(message.id, prompt_msg)
+        if synthetic_source:
+            prompt_msg = await message.channel.send(prompt_text, view=view)
+        else:
+            prompt_msg = await message.reply(
+                prompt_text, view=view, mention_author=False
+            )
+            await self.record_bot_message(message.id, prompt_msg)
         await view.wait()
         if not view.confirmed:
             if view.confirmed is None:
@@ -1009,7 +1091,13 @@ class MediaCog(commands.Cog):
         return True, prompt_msg
 
     async def process_message_targets(
-        self, message: discord.Message, targets: list[tuple[str, bool]]
+        self,
+        message: discord.Message,
+        targets: list[tuple[str, bool]],
+        *,
+        delete_user_id: int | None = None,
+        ack_line: str | None = None,
+        mode: str | None = None,
     ):
         if not targets:
             return
@@ -1030,10 +1118,62 @@ class MediaCog(commands.Cog):
                     pass
             return
 
-        for url, is_spoiler in targets:
+        for idx, (url, is_spoiler) in enumerate(targets):
             if message.id in self.deleted_sources:
                 break
-            await self.handle_url(message, url, is_spoiler)
+            kwargs: dict = {"delete_user_id": delete_user_id}
+            if idx == 0 and ack_line is not None:
+                kwargs["ack_line"] = ack_line
+            if mode is not None:
+                kwargs["mode"] = mode
+            await self.handle_url(message, url, is_spoiler, **kwargs)
+
+    def _is_bot_mention(self, message: discord.Message) -> bool:
+        if self.bot.user is None:
+            return False
+        uid = self.bot.user.id
+        content = message.content or ""
+        return f"<@{uid}>" in content or f"<@!{uid}>" in content
+
+    async def _is_reply_to_standalone_bot_message(
+        self, message: discord.Message
+    ) -> bool:
+        if (
+            self.bot.user is None
+            or message.reference is None
+            or self.bot.user not in getattr(message, "mentions", ())
+        ):
+            return False
+        ref_msg = await self._fetch_referenced_message(message)
+        if ref_msg is None or ref_msg.author.id != self.bot.user.id:
+            return False
+        return not (
+            getattr(ref_msg, "attachments", ())
+            or getattr(ref_msg, "embeds", ())
+            or getattr(ref_msg, "components", ())
+        )
+
+    async def _fetch_referenced_message(
+        self, message: discord.Message
+    ) -> discord.Message | None:
+        if message.reference is None:
+            return None
+        if isinstance(message.reference.resolved, discord.Message):
+            return message.reference.resolved
+        if message.reference.message_id is None:
+            return None
+        try:
+            return await message.channel.fetch_message(message.reference.message_id)
+        except discord.HTTPException:
+            return None
+
+    async def _is_reply_to_bot(self, message: discord.Message) -> bool:
+        if message.reference is None or self.bot.user is None:
+            return False
+        if isinstance(message.reference.resolved, discord.Message):
+            return message.reference.resolved.author.id == self.bot.user.id
+        ref_msg = await self._fetch_referenced_message(message)
+        return ref_msg is not None and ref_msg.author.id == self.bot.user.id
 
     def next_greeting(self, user_name: str) -> str:
         """Cycles through Caim's greeting lines in shuffled order without back-to-back repeats."""
@@ -1050,6 +1190,23 @@ class MediaCog(commands.Cog):
         self._last_greet = template
         return template.format(user=user_name)
 
+    def next_on_demand(self, user_name: str) -> tuple[str, str]:
+        """Cycles through Caim's on-demand ping/reply lines in shuffled order without back-to-back repeats."""
+        if not self._on_demand_bag:
+            pool = [
+                ("happy", line) for line in CAIM_DIALOGUE["happy"]["on_demand"]
+            ] + [
+                ("blunt", line) for line in CAIM_DIALOGUE["blunt"]["on_demand"]
+            ]
+            random.shuffle(pool)
+            if len(pool) > 1 and pool[-1] == self._last_on_demand:
+                pool[0], pool[-1] = pool[-1], pool[0]
+            self._on_demand_bag = pool
+        entry = self._on_demand_bag.pop()
+        self._last_on_demand = entry
+        mode, template = entry
+        return mode, template.format(user=user_name)
+
     @commands.hybrid_command(
         name="hi",
         aliases=["hello", "hey", "yo"],
@@ -1060,6 +1217,292 @@ class MediaCog(commands.Cog):
         await ctx.reply(
             self.next_greeting(ctx.author.display_name),
             mention_author=False,
+        )
+
+    @commands.hybrid_command(
+        name="autoembed",
+        description="Toggle auto-embedding on or off per platform for your own links",
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(
+        platform="Platform to toggle (leave blank to open the interactive menu)",
+        state="Turn auto-embedding on or off (leave blank to flip)",
+    )
+    async def autoembed_command(
+        self,
+        ctx: commands.Context,
+        platform: Optional[
+            Literal[
+                "twitter",
+                "instagram",
+                "tiktok",
+                "pixiv",
+                "bilibili",
+                "xiaohongshu",
+                "bluesky",
+                "reddit",
+                "threads",
+                "doujinshi",
+                "boorus",
+                "other",
+                "all",
+            ]
+        ] = None,
+        state: Optional[Literal["on", "off"]] = None,
+    ):
+        """Per-user auto-embed toggles separated by platform."""
+        mode = random.choice(("happy", "blunt"))
+        if platform is None:
+            guild_id = ctx.guild.id if ctx.guild else None
+            view = EmbedPrefsView(ctx.author.id, self, mode=mode, guild_id=guild_id)
+            embed = view.build_embed(ctx.author)
+            await ctx.reply(
+                embed=embed,
+                view=view,
+                mention_author=False,
+                ephemeral=True,
+            )
+            return
+
+        if platform == "all":
+            has_disabled = bool(self.user_prefs.get(ctx.author.id))
+            if state == "off" or (state is None and not has_disabled):
+                self.user_prefs[ctx.author.id] = {
+                    key for key, _ in SUPPORTED_PLATFORMS
+                }
+                save_user_prefs(self.user_prefs, path=self.user_prefs_file)
+                msg = (
+                    "Got it—auto-embedding is now **⏸️ OFF** across all platforms for your links! "
+                    "You can still ping `@Caim-kun`, reply to me, use `/embed`, or right-click **Apps → Embed Media** whenever you want me to grab one. (・ω・)ノ"
+                    if mode == "happy"
+                    else (
+                        "Fine, auto-embedding is **⏸️ OFF** for all your links now. Less work for me. "
+                        "Ping `@Caim-kun`, reply to me, run `/embed`, or use **Apps → Embed Media** if you change your mind. (¬_¬)"
+                    )
+                )
+            else:
+                self.user_prefs.pop(ctx.author.id, None)
+                save_user_prefs(self.user_prefs, path=self.user_prefs_file)
+                msg = (
+                    "All platforms are back to **✅ ON** (default) for your links! "
+                    "Drop links anytime and I'll handle 'em. ٩(ˊᗜˋ)و"
+                    if mode == "happy"
+                    else (
+                        "All platforms are back to **✅ ON** (default) for your links. "
+                        "Try not to flood the chat. ( ￣っ￣)"
+                    )
+                )
+            await ctx.reply(msg, mention_author=False, ephemeral=True)
+            return
+
+        current = is_user_platform_enabled(self.user_prefs, ctx.author.id, platform)
+        new_enabled = (state == "on") if state is not None else (not current)
+        set_user_platform_enabled(
+            self.user_prefs,
+            ctx.author.id,
+            platform,
+            new_enabled,
+            path=self.user_prefs_file,
+        )
+        label = PLATFORM_LABELS[platform]
+        if new_enabled:
+            msg = (
+                f"**{label}** auto-embedding is now **✅ ON** for your links! (・ω・)ノ"
+                if mode == "happy"
+                else f"Fine, **{label}** auto-embedding is back **✅ ON** for your links. (￣^￣)"
+            )
+        else:
+            msg = (
+                f"**{label}** auto-embedding is now **⏸️ OFF** for your links! "
+                "Ping `@Caim-kun`, reply to me, or use `/embed` / **Apps → Embed Media** anytime you still want me to embed one! (・ω・)ノ"
+                if mode == "happy"
+                else (
+                    f"**{label}** auto-embedding is **⏸️ OFF** for your links now. "
+                    "Ping `@Caim-kun`, reply to me, or use `/embed` / **Apps → Embed Media** if you actually need me. (¬_¬)"
+                )
+            )
+        await ctx.reply(msg, mention_author=False, ephemeral=True)
+
+    def _format_embed_outcome(
+        self, statuses: list[str], *, mode: str
+    ) -> str:
+        if not statuses:
+            return (
+                "No supported media links found there! (・・?)"
+                if mode == "happy"
+                else "No supported links found there. (¬_¬)"
+            )
+        if all(s == "ok" for s in statuses):
+            return (
+                "Done! Embedded that for you! ٩(ˊᗜˋ)و"
+                if mode == "happy"
+                else "Done. Embedded it. ( ￣っ￣)"
+            )
+        if "forbidden" in statuses and "ok" not in statuses:
+            return (
+                "I couldn't post in this channel/DM—I'm missing permission to send messages or attach files here! (；´Д｀)"
+                if mode == "happy"
+                else "Missing permissions to send messages or attach files here. Can't help you if Discord blocks me. (￣ヘ￣)"
+            )
+        if all(s == "cancelled" for s in statuses):
+            return "Cancelled."
+        if "ok" in statuses:
+            return (
+                "Finished! Most of it went through, though at least one link hit a snag. (・_・;)"
+                if mode == "happy"
+                else "Done, though at least one link didn't make it through. (¬_¬)"
+            )
+        return (
+            "Aww, I couldn't pull any media from that link! (；´Д｀)"
+            if mode == "happy"
+            else "Couldn't pull anything from that link. What a waste of time. (￣ヘ￣)"
+        )
+
+    @commands.hybrid_command(
+        name="embed",
+        description="Embed a media link on demand (works even if auto-embed is off)",
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(
+        url="Link to embed",
+        spoiler="Wrap the uploaded media and caption in spoiler tags",
+    )
+    async def embed_command(
+        self,
+        ctx: commands.Context,
+        url: Optional[str] = None,
+        spoiler: bool = False,
+    ):
+        """Embeds a link on demand, bypassing /ignore and per-user platform toggles."""
+        mode = random.choice(("happy", "blunt"))
+        in_maint, maint_reason = self.get_maintenance_state()
+        if in_maint:
+            await ctx.reply(
+                f"🔧 **{maint_reason}** (Embedding is paused until I'm back!)",
+                mention_author=False,
+                ephemeral=True,
+            )
+            return
+
+        if ctx.interaction is not None:
+            await ctx.defer(ephemeral=True)
+
+        targets: list[tuple[str, bool]] = []
+        if url:
+            raw_input = url.strip()
+            is_spoiler = spoiler or ("||" in raw_input)
+            cleaned = clean_extracted_url(raw_input.strip("<>|"))
+            normalized = normalize_url(cleaned) if cleaned else ""
+            if (
+                not normalized
+                or not is_safe_public_url(normalized)
+                or not self._is_supported_normalized_url(normalized)
+            ):
+                bad_msg = (
+                    "Hmm, that link isn't on a site I support (or it isn't a valid public link)! (・・?)"
+                    if mode == "happy"
+                    else "That link isn't supported or isn't a valid public URL. (¬_¬)"
+                )
+                await ctx.reply(bad_msg, mention_author=False, ephemeral=True)
+                return
+            targets = [(normalized, is_spoiler)]
+        elif ctx.interaction is None and ctx.message.reference:
+            ref_msg = await self._fetch_referenced_message(ctx.message)
+            if ref_msg and ref_msg.content:
+                targets = self.extract_matching_urls(
+                    ref_msg.content, bypass_user_prefs=True
+                )
+                if spoiler:
+                    targets = [(u, True) for u, _ in targets]
+            if not targets:
+                no_ref_msg = (
+                    "I didn't find any supported media links on that message! (；・∀・)"
+                    if mode == "happy"
+                    else "No supported links on that message. (눈_눈)"
+                )
+                await ctx.reply(no_ref_msg, mention_author=False)
+                return
+        else:
+            prompt_msg = (
+                "Drop a link with `/embed <url>` or reply to a message with `!embed`! (・ω・)ノ"
+                if mode == "happy"
+                else "Give me a link with `/embed <url>` or reply to one with `!embed`. I'm not guessing. (¬_¬)"
+            )
+            await ctx.reply(prompt_msg, mention_author=False, ephemeral=True)
+            return
+
+        if ctx.interaction is not None:
+            statuses: list[str] = []
+            for target_url, target_spoiler in targets:
+                status = await self.handle_url(
+                    ctx.message,
+                    target_url,
+                    target_spoiler,
+                    synthetic_source=True,
+                    delete_user_id=ctx.author.id,
+                )
+                statuses.append(status)
+            await ctx.send(
+                self._format_embed_outcome(statuses, mode=mode),
+                ephemeral=True,
+            )
+        else:
+            for target_url, target_spoiler in targets:
+                if ctx.message.id in self.deleted_sources:
+                    break
+                await self.handle_url(
+                    ctx.message,
+                    target_url,
+                    target_spoiler,
+                    synthetic_source=False,
+                )
+
+    async def embed_media_context(
+        self, interaction: discord.Interaction, message: discord.Message
+    ):
+        """Right-click Apps -> Embed Media context menu."""
+        mode = random.choice(("happy", "blunt"))
+        await interaction.response.defer(ephemeral=True)
+
+        in_maint, maint_reason = self.get_maintenance_state()
+        if in_maint:
+            await interaction.followup.send(
+                f"🔧 **{maint_reason}** (Embedding is paused until I'm back!)",
+                ephemeral=True,
+            )
+            return
+
+        targets = self.extract_matching_urls(
+            message.content or "", bypass_user_prefs=True
+        )
+        if not targets:
+            empty_msg = (
+                "No supported media links found on that message! (・・?)"
+                if mode == "happy"
+                else "No supported links on that message. Don't waste my time. (눈_눈)"
+            )
+            await interaction.followup.send(empty_msg, ephemeral=True)
+            return
+
+        statuses: list[str] = []
+        for url, is_spoiler in targets:
+            if message.id in self.deleted_sources:
+                statuses.append("cancelled")
+                break
+            status = await self.handle_url(
+                message,
+                url,
+                is_spoiler,
+                synthetic_source=False,
+                delete_user_id=interaction.user.id,
+            )
+            statuses.append(status)
+
+        await interaction.followup.send(
+            self._format_embed_outcome(statuses, mode=mode),
+            ephemeral=True,
         )
 
     @commands.Cog.listener()
@@ -1074,17 +1517,65 @@ class MediaCog(commands.Cog):
         if ctx.valid:
             return
 
-        targets = self.extract_matching_urls(message.content)
+        is_mention = self._is_bot_mention(message)
+        is_reply_to_bot = (
+            not is_mention
+            and message.reference is not None
+            and bool(URL_REGEX.search(message.content))
+            and await self._is_reply_to_bot(message)
+        )
+        bypass_user_prefs = is_mention or is_reply_to_bot
+        policy = get_guild_autoembed_policy(
+            self.guild_settings, message.guild.id if message.guild else None
+        )
+
+        if bypass_user_prefs:
+            targets = self.extract_matching_urls(
+                message.content,
+                user_id=message.author.id,
+                bypass_user_prefs=True,
+            )
+        elif policy == "force_off":
+            targets = []
+        else:
+            targets = self.extract_matching_urls(
+                message.content,
+                user_id=message.author.id,
+                bypass_user_prefs=(policy == "force_on"),
+            )
         if targets:
-            await self.process_message_targets(message, targets)
+            ack_mode = None
+            ack_line = None
+            if bypass_user_prefs:
+                ack_mode, ack_line = self.next_on_demand(message.author.display_name)
+            await self.process_message_targets(
+                message, targets, ack_line=ack_line, mode=ack_mode
+            )
             return
 
-        if self.bot.user is not None:
-            uid = self.bot.user.id
-            is_direct_mention = (
-                f"<@{uid}>" in message.content or f"<@!{uid}>" in message.content
-            )
-            if is_direct_mention and not message.content.lstrip().startswith("!"):
+        if is_mention:
+            if message.reference is not None:
+                ref_msg = await self._fetch_referenced_message(message)
+                if ref_msg is not None and (
+                    self.bot.user is None or ref_msg.author.id != self.bot.user.id
+                ):
+                    ref_targets = self.extract_matching_urls(
+                        ref_msg.content or "", bypass_user_prefs=True
+                    )
+                    if ref_targets:
+                        ack_mode, ack_line = self.next_on_demand(
+                            message.author.display_name
+                        )
+                        await self.process_message_targets(
+                            ref_msg,
+                            ref_targets,
+                            delete_user_id=message.author.id,
+                            ack_line=ack_line,
+                            mode=ack_mode,
+                        )
+                        return
+
+            if not message.content.lstrip().startswith("!"):
                 now = time.monotonic()
                 if now - self.greet_cooldowns.get(message.channel.id, 0.0) >= 3.0:
                     self.greet_cooldowns[message.channel.id] = now
@@ -1095,6 +1586,20 @@ class MediaCog(commands.Cog):
                         )
                     except discord.HTTPException:
                         pass
+        elif (
+            not message.content.lstrip().startswith("!")
+            and await self._is_reply_to_standalone_bot_message(message)
+        ):
+            now = time.monotonic()
+            if now - self.greet_cooldowns.get(message.channel.id, 0.0) >= 3.0:
+                self.greet_cooldowns[message.channel.id] = now
+                try:
+                    await message.reply(
+                        self.next_greeting(message.author.display_name),
+                        mention_author=False,
+                    )
+                except discord.HTTPException:
+                    pass
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
@@ -1107,8 +1612,62 @@ class MediaCog(commands.Cog):
         if after.channel.id in self.ignored_channels:
             return
 
-        before_urls = {url for url, _ in self.extract_matching_urls(before.content or "")}
-        after_targets = self.extract_matching_urls(after.content)
+        before_content = before.content or ""
+        before_mention = self._is_bot_mention(before)
+        after_mention = self._is_bot_mention(after)
+        before_reply = (
+            not before_mention
+            and before.reference is not None
+            and bool(URL_REGEX.search(before_content))
+            and await self._is_reply_to_bot(before)
+        )
+        after_reply = (
+            not after_mention
+            and after.reference is not None
+            and bool(URL_REGEX.search(after.content))
+            and await self._is_reply_to_bot(after)
+        )
+        before_bypass = before_mention or before_reply
+        after_bypass = after_mention or after_reply
+        policy = get_guild_autoembed_policy(
+            self.guild_settings, after.guild.id if after.guild else None
+        )
+
+        if before_bypass:
+            before_urls = {
+                url
+                for url, _ in self.extract_matching_urls(
+                    before_content,
+                    user_id=before.author.id,
+                    bypass_user_prefs=True,
+                )
+            }
+        elif policy == "force_off":
+            before_urls = set()
+        else:
+            before_urls = {
+                url
+                for url, _ in self.extract_matching_urls(
+                    before_content,
+                    user_id=before.author.id,
+                    bypass_user_prefs=(policy == "force_on"),
+                )
+            }
+
+        if after_bypass:
+            after_targets = self.extract_matching_urls(
+                after.content,
+                user_id=after.author.id,
+                bypass_user_prefs=True,
+            )
+        elif policy == "force_off":
+            after_targets = []
+        else:
+            after_targets = self.extract_matching_urls(
+                after.content,
+                user_id=after.author.id,
+                bypass_user_prefs=(policy == "force_on"),
+            )
         new_targets = [
             (url, is_spoiler)
             for url, is_spoiler in after_targets
@@ -1116,15 +1675,38 @@ class MediaCog(commands.Cog):
         ]
         await self.process_message_targets(after, new_targets)
 
-    async def handle_url(self, message: discord.Message, url: str, is_spoiler: bool):
-        try:
-            await message.add_reaction("⏳")
-        except discord.HTTPException:
-            pass
+    async def handle_url(
+        self,
+        message: discord.Message,
+        url: str,
+        is_spoiler: bool,
+        *,
+        synthetic_source: bool = False,
+        delete_user_id: int | None = None,
+        ack_line: str | None = None,
+        mode: str | None = None,
+    ) -> Literal["ok", "forbidden", "failed", "cancelled"]:
+        effective_author_id = (
+            delete_user_id if delete_user_id is not None else message.author.id
+        )
+        effective_source_id = 0 if synthetic_source else message.id
 
-        mode = random.choice(("happy", "blunt"))
+        def is_deleted() -> bool:
+            return not synthetic_source and message.id in self.deleted_sources
+
+        if not synthetic_source:
+            try:
+                await message.add_reaction("⏳")
+            except discord.HTTPException:
+                pass
+
+        mode = mode or random.choice(("happy", "blunt"))
         user_name = message.author.display_name
-        tracker = StatusTracker(message, cog=self)
+        tracker = StatusTracker(
+            message, cog=self, synthetic_source=synthetic_source
+        )
+        if ack_line:
+            await tracker.update(f"⏳ {ack_line}", force=True)
         tracker.start_watchdog(mode, user_name)
         prompted = False
 
@@ -1147,37 +1729,58 @@ class MediaCog(commands.Cog):
             eh_match = EXHENTAI_GALLERY_REGEX.search(url)
             if eh_match:
                 gid, token = eh_match.groups()
-                await self.handle_exhentai(message, url, gid, token, is_spoiler)
+                await self.handle_exhentai(
+                    message,
+                    url,
+                    gid,
+                    token,
+                    is_spoiler,
+                    synthetic_source=synthetic_source,
+                    delete_user_id=delete_user_id,
+                )
                 await tracker.delete()
-                return
+                return "ok"
 
             if host_matches(url, DOUJINSHI_COVER_DOMAINS):
-                handled = await self.handle_doujinshi_cover(message, url, is_spoiler)
+                handled = await self.handle_doujinshi_cover(
+                    message,
+                    url,
+                    is_spoiler,
+                    synthetic_source=synthetic_source,
+                    delete_user_id=delete_user_id,
+                )
                 if handled:
                     await tracker.delete()
-                    return
+                    return "ok"
 
             is_twitter = bool(TWITTER_STATUS_REGEX.search(url))
             fx_author = None
             fx_body = None
+            fx_translation = None
+            fx_lang = None
             ref_author = None
             ref_body = None
+            ref_fx_translation = None
+            ref_fx_lang = None
             fx_media_entries: list[tuple[list[str], dict]] = []
             fx_ok = False
 
             t0 = time.monotonic()
             if is_twitter:
-                (media_entries, pre_author, pre_body), (
-                    fx_author,
-                    fx_body,
-                    ref_author,
-                    ref_body,
-                    fx_media_entries,
-                    fx_ok,
-                ) = await asyncio.gather(
+                (media_entries, pre_author, pre_body), post = await asyncio.gather(
                     self.resolve_gallery_dl(url),
-                    fetch_twitter_details(url, session),
+                    fetch_twitter_post(url, session),
                 )
+                fx_author = post.author
+                fx_body = post.body
+                fx_translation = post.translation
+                fx_lang = post.lang
+                ref_author = post.ref_author
+                ref_body = post.ref_body
+                ref_fx_translation = post.ref_translation
+                ref_fx_lang = post.ref_lang
+                fx_media_entries = post.media_entries
+                fx_ok = post.ok
                 if not media_entries and fx_media_entries:
                     logger.info(
                         f"[Media] Using fxtwitter media fallback ({len(fx_media_entries)} URLs)"
@@ -1190,8 +1793,8 @@ class MediaCog(commands.Cog):
                 f"[Media] Resolved {len(media_entries)} URLs in {time.monotonic() - t0:.1f}s"
             )
 
-            if message.id in self.deleted_sources:
-                return
+            if is_deleted():
+                return "cancelled"
 
             if len(media_entries) > 10:
                 prompted = True
@@ -1199,11 +1802,16 @@ class MediaCog(commands.Cog):
                 self.download_semaphore.release()
                 sem_held = False
                 confirmed, prompt_msg = await self.prompt_large_upload(
-                    message, len(media_entries), mode, user_name
+                    message,
+                    len(media_entries),
+                    mode,
+                    user_name,
+                    synthetic_source=synthetic_source,
+                    author_id=effective_author_id,
                 )
                 tracker.msg = prompt_msg
-                if not confirmed or message.id in self.deleted_sources:
-                    return
+                if not confirmed or is_deleted():
+                    return "cancelled"
                 await self.download_semaphore.acquire()
                 sem_held = True
                 tracker.start_watchdog(mode, user_name)
@@ -1224,8 +1832,8 @@ class MediaCog(commands.Cog):
                         f"in {time.monotonic() - t1:.1f}s"
                     )
 
-                if message.id in self.deleted_sources:
-                    return
+                if is_deleted():
+                    return "cancelled"
 
                 if not files and not (is_twitter and fx_ok and not fx_media_entries):
                     logger.info("[Media] Falling back to CLI downloader...")
@@ -1261,8 +1869,8 @@ class MediaCog(commands.Cog):
                     dl_author = dl_author or bili_author
                     dl_body = dl_body or bili_body
 
-                if message.id in self.deleted_sources:
-                    return
+                if is_deleted():
+                    return "cancelled"
 
                 author = dl_author or pre_author or fx_author
                 body = dl_body or pre_body or fx_body
@@ -1276,9 +1884,23 @@ class MediaCog(commands.Cog):
                 ref_translation = None
                 tl_tasks = []
                 if body:
-                    tl_tasks.append(translate_to_english(body, session))
+                    tl_tasks.append(
+                        resolve_english_translation(
+                            body,
+                            session,
+                            preferred_translation=fx_translation,
+                            source_lang=fx_lang,
+                        )
+                    )
                 if ref_body:
-                    tl_tasks.append(translate_to_english(ref_body, session))
+                    tl_tasks.append(
+                        resolve_english_translation(
+                            ref_body,
+                            session,
+                            preferred_translation=ref_fx_translation,
+                            source_lang=ref_fx_lang,
+                        )
+                    )
 
                 if tl_tasks:
                     tl_results = await asyncio.gather(*tl_tasks)
@@ -1304,16 +1926,21 @@ class MediaCog(commands.Cog):
 
                 link_view = SourceLinkView(
                     url,
-                    author_id=message.author.id,
-                    source_msg_id=message.id,
+                    author_id=effective_author_id,
+                    source_msg_id=effective_source_id,
                     cog=self,
                 )
 
                 if not files:
                     if is_bilibili and await self.post_bilibili_embed_fallback(
-                        message, url, is_spoiler, tracker
+                        message,
+                        url,
+                        is_spoiler,
+                        tracker,
+                        synthetic_source=synthetic_source,
+                        delete_user_id=delete_user_id,
                     ):
-                        return
+                        return "ok"
                     if is_twitter and (translation or ref_translation or ref_body):
                         allow_embed = bool(preview_urls) and not is_spoiler
                         sent = await message.channel.send(
@@ -1321,28 +1948,37 @@ class MediaCog(commands.Cog):
                             view=link_view,
                             suppress_embeds=not allow_embed,
                         )
-                        await self.record_bot_message(message.id, sent)
-                        try:
-                            await message.edit(suppress=True)
-                        except discord.HTTPException:
-                            pass
+                        if not synthetic_source:
+                            await self.record_bot_message(message.id, sent)
+                            try:
+                                await message.edit(suppress=True)
+                            except discord.HTTPException:
+                                pass
+                        await tracker.delete()
+                        return "ok"
+                    if synthetic_source:
                         await tracker.delete()
                     elif not is_twitter or not fx_ok or fx_media_entries or tracker.msg:
                         await tracker.update(
                             get_caim_line(mode, "fail", user=user_name), force=True
                         )
-                    return
+                    return "failed"
 
                 if not prompted and len(files) > 10:
                     await tracker.delete()
                     self.download_semaphore.release()
                     sem_held = False
                     confirmed, prompt_msg = await self.prompt_large_upload(
-                        message, len(files), mode, user_name
+                        message,
+                        len(files),
+                        mode,
+                        user_name,
+                        synthetic_source=synthetic_source,
+                        author_id=effective_author_id,
                     )
                     tracker.msg = prompt_msg
-                    if not confirmed or message.id in self.deleted_sources:
-                        return
+                    if not confirmed or is_deleted():
+                        return "cancelled"
                     await self.download_semaphore.acquire()
                     sem_held = True
                     tracker.start_watchdog(mode, user_name)
@@ -1400,16 +2036,24 @@ class MediaCog(commands.Cog):
 
                 if not processed_files:
                     if is_bilibili and await self.post_bilibili_embed_fallback(
-                        message, url, is_spoiler, tracker
+                        message,
+                        url,
+                        is_spoiler,
+                        tracker,
+                        synthetic_source=synthetic_source,
+                        delete_user_id=delete_user_id,
                     ):
-                        return
-                    await tracker.update(
-                        get_caim_line(
-                            mode, "too_large", user=user_name, limit=max_file_mb
-                        ),
-                        force=True,
-                    )
-                    return
+                        return "ok"
+                    if synthetic_source:
+                        await tracker.delete()
+                    else:
+                        await tracker.update(
+                            get_caim_line(
+                                mode, "too_large", user=user_name, limit=max_file_mb
+                            ),
+                            force=True,
+                        )
+                    return "failed"
 
                 batches: list[list[Path]] = []
                 current_batch: list[Path] = []
@@ -1430,65 +2074,167 @@ class MediaCog(commands.Cog):
                 if current_batch:
                     batches.append(current_batch)
 
+                caption_pos = get_guild_caption_position(
+                    self.guild_settings,
+                    message.guild.id if message.guild else None,
+                )
+                allow_embed = bool(preview_urls) and not is_spoiler
                 uploaded_any = False
                 batch_msg_ids: list[int] = []
-                for idx, batch in enumerate(batches):
-                    if message.id in self.deleted_sources:
-                        break
-                    if tracker.msg is not None or len(batches) > 1:
-                        await tracker.update(
-                            f"⏳ Uploading batch {idx + 1}/{len(batches)} to Discord "
-                            f"({len(batch)} files)...",
-                            force=True,
-                        )
-                    t_up = time.monotonic()
-                    discord_files = [
-                        discord.File(str(path), spoiler=is_spoiler) for path in batch
-                    ]
-                    sent = await message.channel.send(
-                        files=discord_files,
-                        suppress_embeds=True,
-                    )
-                    await self.record_bot_message(message.id, sent)
-                    batch_msg_ids.append(sent.id)
-                    logger.info(
-                        f"[Media] Uploaded batch {idx + 1}/{len(batches)} "
-                        f"in {time.monotonic() - t_up:.1f}s"
-                    )
-                    uploaded_any = True
 
-                if uploaded_any and message.id not in self.deleted_sources:
-                    allow_embed = bool(preview_urls) and not is_spoiler
-                    header_view = SourceLinkView(
-                        url,
-                        author_id=message.author.id,
-                        source_msg_id=message.id,
-                        cog=self,
-                        extra_msg_ids=batch_msg_ids,
-                    )
-                    sent_header = await message.channel.send(
-                        content=header,
-                        view=header_view,
-                        suppress_embeds=not allow_embed,
-                    )
-                    await self.record_bot_message(message.id, sent_header)
-                    try:
-                        await message.edit(suppress=True)
-                    except discord.HTTPException:
-                        pass
+                if caption_pos == "above":
+                    if len(batches) == 1:
+                        if not is_deleted():
+                            if tracker.msg is not None:
+                                await tracker.update(
+                                    f"⏳ Uploading to Discord ({len(batches[0])} files)...",
+                                    force=True,
+                                )
+                            t_up = time.monotonic()
+                            discord_files = [
+                                discord.File(str(path), spoiler=is_spoiler)
+                                for path in batches[0]
+                            ]
+                            header_view = SourceLinkView(
+                                url,
+                                author_id=effective_author_id,
+                                source_msg_id=effective_source_id,
+                                cog=self,
+                            )
+                            sent = await message.channel.send(
+                                content=header,
+                                files=discord_files,
+                                view=header_view,
+                                suppress_embeds=not allow_embed,
+                            )
+                            if not synthetic_source:
+                                await self.record_bot_message(message.id, sent)
+                            logger.info(
+                                f"[Media] Uploaded 1/1 batch in {time.monotonic() - t_up:.1f}s"
+                            )
+                            uploaded_any = True
+                    else:
+                        for idx, batch in enumerate(batches):
+                            if is_deleted():
+                                break
+                            if tracker.msg is not None or len(batches) > 1:
+                                await tracker.update(
+                                    f"⏳ Uploading batch {idx + 1}/{len(batches)} to Discord "
+                                    f"({len(batch)} files)...",
+                                    force=True,
+                                )
+                            t_up = time.monotonic()
+                            discord_files = [
+                                discord.File(str(path), spoiler=is_spoiler)
+                                for path in batch
+                            ]
+                            if idx == 0:
+                                sent = await message.channel.send(
+                                    content=header,
+                                    files=discord_files,
+                                    suppress_embeds=not allow_embed,
+                                )
+                                batch_msg_ids.append(sent.id)
+                            elif idx == len(batches) - 1:
+                                header_view = SourceLinkView(
+                                    url,
+                                    author_id=effective_author_id,
+                                    source_msg_id=effective_source_id,
+                                    cog=self,
+                                    extra_msg_ids=batch_msg_ids,
+                                )
+                                sent = await message.channel.send(
+                                    files=discord_files,
+                                    view=header_view,
+                                    suppress_embeds=True,
+                                )
+                                batch_msg_ids.append(sent.id)
+                            else:
+                                sent = await message.channel.send(
+                                    files=discord_files,
+                                    suppress_embeds=True,
+                                )
+                                batch_msg_ids.append(sent.id)
+
+                            if not synthetic_source:
+                                await self.record_bot_message(message.id, sent)
+                            logger.info(
+                                f"[Media] Uploaded batch {idx + 1}/{len(batches)} "
+                                f"in {time.monotonic() - t_up:.1f}s"
+                            )
+                            uploaded_any = True
+                else:
+                    for idx, batch in enumerate(batches):
+                        if is_deleted():
+                            break
+                        if tracker.msg is not None or len(batches) > 1:
+                            await tracker.update(
+                                f"⏳ Uploading batch {idx + 1}/{len(batches)} to Discord "
+                                f"({len(batch)} files)...",
+                                force=True,
+                            )
+                        t_up = time.monotonic()
+                        discord_files = [
+                            discord.File(str(path), spoiler=is_spoiler)
+                            for path in batch
+                        ]
+                        sent = await message.channel.send(
+                            files=discord_files,
+                            suppress_embeds=True,
+                        )
+                        if not synthetic_source:
+                            await self.record_bot_message(message.id, sent)
+                        batch_msg_ids.append(sent.id)
+                        logger.info(
+                            f"[Media] Uploaded batch {idx + 1}/{len(batches)} "
+                            f"in {time.monotonic() - t_up:.1f}s"
+                        )
+                        uploaded_any = True
+
+                    if uploaded_any and not is_deleted():
+                        header_view = SourceLinkView(
+                            url,
+                            author_id=effective_author_id,
+                            source_msg_id=effective_source_id,
+                            cog=self,
+                            extra_msg_ids=batch_msg_ids,
+                        )
+                        sent_header = await message.channel.send(
+                            content=header,
+                            view=header_view,
+                            suppress_embeds=not allow_embed,
+                        )
+                        if not synthetic_source:
+                            await self.record_bot_message(message.id, sent_header)
+
+                if uploaded_any and not is_deleted():
+                    if not synthetic_source:
+                        try:
+                            await message.edit(suppress=True)
+                        except discord.HTTPException:
+                            pass
                     await tracker.delete()
+                    return "ok"
+
+                await tracker.delete()
+                return "cancelled"
 
         except discord.Forbidden:
             logger.info(
                 f"[Media] Missing channel permissions in #{getattr(message.channel, 'name', message.channel.id)}"
             )
-            try:
-                await message.add_reaction("🚫")
-            except discord.HTTPException:
-                pass
+            if not synthetic_source:
+                try:
+                    await message.add_reaction("🚫")
+                except discord.HTTPException:
+                    pass
+            await tracker.delete()
+            return "forbidden"
         except Exception as e:
             logger.exception(f"Error handling {url}")
-            if message.id not in self.deleted_sources:
+            if synthetic_source:
+                await tracker.delete()
+            elif not is_deleted():
                 if "timed out" in str(e).lower():
                     await tracker.update(
                         get_caim_line(mode, "timeout_dl", user=user_name), force=True
@@ -1498,11 +2244,12 @@ class MediaCog(commands.Cog):
                         get_caim_line(mode, "fail", user=user_name),
                         force=True,
                     )
+            return "failed"
         finally:
             if sem_held:
                 self.download_semaphore.release()
             tracker.stop_watchdog()
-            if self.bot.user is not None:
+            if not synthetic_source and self.bot.user is not None:
                 try:
                     await message.remove_reaction("⏳", self.bot.user)
                 except discord.HTTPException:

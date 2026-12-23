@@ -217,6 +217,36 @@ async def translate_to_english(
     return translated
 
 
+async def resolve_english_translation(
+    text: str,
+    session: aiohttp.ClientSession,
+    preferred_translation: str | None = None,
+    source_lang: str | None = None,
+) -> str | None:
+    """Uses a pre-fetched translation (e.g. FxTwitter/Grok) when valid, else falls back to Google Translate."""
+    if not text:
+        return None
+
+    def strip_urls_ws(raw: str) -> str:
+        val = PLAIN_URL_REGEX.sub("", raw)
+        val = re.sub(r"[ \t]{2,}", " ", val)
+        val = re.sub(r"[ \t]+\n", "\n", val)
+        val = re.sub(r"\n{3,}", "\n\n", val)
+        return val.strip()
+
+    cleaned_orig = strip_urls_ws(text)
+
+    if preferred_translation:
+        cleaned_pref = strip_urls_ws(preferred_translation)
+        if cleaned_pref and cleaned_pref.lower() != cleaned_orig.lower():
+            return cleaned_pref
+
+    if source_lang and source_lang.strip().lower().startswith("en") and looks_english(cleaned_orig):
+        return None
+
+    return await translate_to_english(text, session)
+
+
 def format_caption_links(body: str) -> tuple[str, list[str]]:
     """Leaves preview-worthy domains (like Fanbox) bare and suppresses other links."""
     preview_urls: list[str] = []
@@ -269,9 +299,9 @@ def format_italic_quote(
         return []
 
     if as_blockquote:
-        header = f"-# 💬 @{handle}" if handle else "-# 💬 Quoted post"
+        header = f"-# ↳ 💬 @{handle}" if handle else "-# ↳ 💬 Quoted post"
     else:
-        header = f"💬 @{handle}" if handle else "💬 Quoted post"
+        header = f"↳ 💬 @{handle}" if handle else "↳ 💬 Quoted post"
 
     formatted: list[str] = [header]
     for line in lines:
@@ -369,57 +399,57 @@ def format_post_header(
     ref_translation: str | None = None,
     is_spoiler: bool = False,
 ) -> tuple[str, list[str]]:
-    """Builds the author link, optional italicized quote, caption, and non-italic translation."""
+    """Builds the author link, caption, optional italicized quote, and inline translations."""
     parts = [format_author_link(author, url)]
 
     preview_urls: list[str] = []
     block_lines: list[str] = []
+    translate_emoji = os.getenv("TRANSLATE_EMOJI") or TRANSLATE_EMOJI
 
     has_ref = bool(ref_body)
     use_quote_card = has_ref and not is_spoiler
 
-    if ref_body:
-        clean_ref, ref_previews = format_caption_links(ref_body)
-        for u in ref_previews:
-            if u not in preview_urls:
-                preview_urls.append(u)
-        block_lines.extend(
-            format_italic_quote(ref_author, clean_ref, as_blockquote=use_quote_card)
-        )
+    tl_body = ""
+    if translation:
+        tl_body = re.sub(
+            r"[ \t]+\n", "\n", PLAIN_URL_REGEX.sub("", translation)
+        ).strip()
+    tl_ref = ""
+    if ref_translation:
+        tl_ref = re.sub(
+            r"[ \t]+\n", "\n", PLAIN_URL_REGEX.sub("", ref_translation)
+        ).strip()
 
     if body:
         formatted_body, body_previews = format_caption_links(body)
         for u in body_previews:
             if u not in preview_urls:
                 preview_urls.append(u)
-        body_lines = formatted_body.splitlines()
-        if has_ref and body_lines:
-            body_lines[0] = f"↳ {body_lines[0]}"
-        if block_lines and not use_quote_card:
-            block_lines.append("")
-        block_lines.extend(body_lines)
+        block_lines.extend(formatted_body.splitlines())
 
-    if translation or ref_translation:
-        if has_ref and block_lines and not use_quote_card:
-            block_lines.append("")
-        block_lines.append(os.getenv("TRANSLATE_EMOJI") or TRANSLATE_EMOJI)
-        tl_has_ref = False
-        if ref_body:
-            tl_ref = ref_translation or PLAIN_URL_REGEX.sub("", ref_body).strip()
+    if tl_body:
+        block_lines.append(translate_emoji)
+        block_lines.extend(tl_body.splitlines())
+
+    if ref_body:
+        clean_ref, ref_previews = format_caption_links(ref_body)
+        for u in ref_previews:
+            if u not in preview_urls:
+                preview_urls.append(u)
+        quote_lines = format_italic_quote(
+            ref_author, clean_ref, as_blockquote=use_quote_card
+        )
+        if quote_lines:
+            if is_spoiler and block_lines:
+                block_lines.append("")
+            block_lines.extend(quote_lines)
+
             if tl_ref:
-                block_lines.extend(
-                    format_italic_quote(ref_author, tl_ref, as_blockquote=use_quote_card)
-                )
-                tl_has_ref = True
-        if body:
-            tl_body = translation or PLAIN_URL_REGEX.sub("", body).strip()
-            if tl_body:
-                tl_lines = tl_body.splitlines()
-                if tl_has_ref and tl_lines:
-                    tl_lines[0] = f"↳ {tl_lines[0]}"
-                if tl_has_ref and not use_quote_card:
-                    block_lines.append("")
-                block_lines.extend(tl_lines)
+                prefix = "> " if use_quote_card else ""
+                block_lines.append(f"{prefix}{translate_emoji}")
+                for line in (ln.strip() for ln in tl_ref.splitlines() if ln.strip()):
+                    safe_line = line.replace("*", r"\*")
+                    block_lines.append(f"{prefix}*{safe_line}*")
 
     if block_lines:
         body_text = "\n".join(block_lines).strip()

@@ -55,6 +55,11 @@ CAIM_DIALOGUE = {
             "Yo, {user}! My simulations are indicating all systems are green, so just drop a link whenever you're ready! ( ◡̀  ̫ ◡́) ✧",
             "Hello, {user}! Still alive and kicking over here! (・ω・)ノ",
         ],
+        "on_demand": [
+            "On it, {user}! Leave this link to me! I'll embed it in a jiffy ❤︎ ٩(ˊᗜˋ)و",
+            "Ooh, you called for me, {user}! Hold on, Hanged Man and I are pulling it up! (ﾉ´ヮ´)ﾉ",
+            "Gotcha, {user}! Grabbing that link for you right away! Just uhh, give me a sec! ( ◡̀  ̫ ◡́) ✧",
+        ],
     },
     "blunt": {
         "prompt": [
@@ -107,6 +112,11 @@ CAIM_DIALOGUE = {
             "Hmph. Yes, hello, {user}. Now let me get back to my simulations. (,,⩌ _ ⩌,,)",
             "I'm awake, {user}. Stop tapping the glass. (˵ ᓀ ‸ᓀ ˵)",
         ],
+        "on_demand": [
+            "Sigh. . . you want me to embed that for you? What, did I really fail the first time? Whatever. . . here you go (눈ヘ눈)",
+            "Hmph. Calling me over just to grab one link, {user}? Fine, give me a second. (˶ ｰ̀ ⤙ｰ́ ˶) ",
+            "Sigh... Couldn't handle that one without me, {user}? Hold on, pulling it down now. ( ᓀ ‸ᓀ )",
+        ],
     },
 }
 
@@ -151,8 +161,8 @@ SAUCE_DIALOGUE = {
             "No solid matches. My simulations can't fix a dead end, so try the buttons below. (¬⤙¬)",
         ],
         "rate_limited": [
-            "SauceNAO is rate-limiting us right now, {user}. Wait a bit or use the manual buttons below. (¬_¬)",
-            "Too many requests—SauceNAO locked the door for a moment, {user}. Use the buttons below instead. (￣ヘ￣)",
+            "SauceNAO is rate-limiting us right now, {user}. Wait a bit or use the manual buttons below. (¬_¬ᵕ)",
+            "Woah, too many requests. SauceNAO locked the door for a moment, {user}. Use the buttons below instead. (\"-ࡇ-)",
         ],
         "api_error": [
             "SauceNAO choked on that request, {user}. Use the manual search buttons below. (ー_ー;)",
@@ -207,7 +217,7 @@ SONG_DIALOGUE = {
         "found": [
             "Found it. That wasn't even hard, {user}. (˵ ¬ᴗ¬˵)",
             "Here's your song, {user}. Hanged Man won't stop humming it now, so thanks for that. (¬_¬)",
-            "Matched it on the first pass, {user}. You're welcome. ദ്ദി( ˘̀ ֊ ˘́)",
+            "Matched it on the first pass, {user}. You're welcome. ദ്ദി(˶ˉ͈̀꒳ˉ͈́ )✧",
         ],
         "no_match": [
             "Whoops, I drew a blank, {user}. Probably a weird remix, too much talking, or an original sound. (ㅍ _ㅍ)",
