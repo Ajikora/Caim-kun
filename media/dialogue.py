@@ -48,6 +48,12 @@ CAIM_DIALOGUE = {
             "Whoa, that file is way over this server's **{limit} MB** limit, {user}! Even compressing it couldn't squeeze it in. (·•᷄‎ࡇ•᷅ )",
             "Sorry {user}, Discord won't let me upload anything over **{limit} MB** here! =͟͟͞(꒪ᗜ꒪ ‧̣̥̇)",
         ],
+        "rejected": [
+            "Aww, Discord turned that upload down as too large, {user}! (；´Д｀)",
+        ],
+        "partial": [
+            "I got **{posted} of {total}** files up, {user}, but {reason}! (・_・;)",
+        ],
         "greet": [
             "Hi, {user}! Hanged Man's with me, and I'm wide awake and ready to go!  (. ❛ ᴗ ❛.) ",
             "Hey there, {user}! Did you find something cool to share, or are you just checking up on me? (o´∀｀o)",
@@ -104,6 +110,12 @@ CAIM_DIALOGUE = {
         "too_large": [
             "Sigh... Every file exceeded this server's **{limit} MB** limit, {user}. Take it up with Discord. (  -᷅ ⤙ -᷄ )",
             "Too big for this server's **{limit} MB** cap, {user}. Even I can't bend Discord's upload rules. (⇀‸↼‶)",
+        ],
+        "rejected": [
+            "Discord rejected that upload as too large, {user}. Take it up with them. (￣ヘ￣)",
+        ],
+        "partial": [
+            "Sigh... **{posted} of {total}** files posted, {user}, but {reason}. (¬_¬)",
         ],
         "greet": [
             "Sigh... Yes, I'm alive, {user}. You don't need to poke me to check. (¬_¬)",
