@@ -69,23 +69,21 @@ def setup_logging() -> logging.Logger:
         caim_logger.addHandler(stream_handler)
 
     if file_handler is not None:
+        # Both loggers share one handler: a second one would keep caim.log open, and
+        # Windows cannot rename an open file, so rotation would fail and lose records.
+        file_handler.addFilter(_only_discord_warnings)
         discord_logger = logging.getLogger("discord")
         if not any(
             isinstance(h, RotatingFileHandler) for h in discord_logger.handlers
         ):
-            discord_warn_handler = RotatingFileHandler(
-                LOG_FILE,
-                maxBytes=512 * 1024,
-                backupCount=2,
-                encoding="utf-8",
-            )
-            discord_warn_handler.setLevel(logging.WARNING)
-            discord_warn_handler.setFormatter(
-                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-            )
-            discord_logger.addHandler(discord_warn_handler)
+            discord_logger.addHandler(file_handler)
 
     return caim_logger
+
+
+def _only_discord_warnings(record: logging.LogRecord) -> bool:
+    """Keeps discord.py records below WARNING out of the shared log file."""
+    return record.levelno >= logging.WARNING or not record.name.startswith("discord")
 
 
 def load_json_file(path: Path, default):
