@@ -6,6 +6,7 @@ maximum per request. Which of them applies on boosted servers is unknown, so the
 """
 
 import asyncio
+import json
 import os
 import re
 import tempfile
@@ -21,6 +22,7 @@ from PIL import Image
 
 from cogs.media import MediaCog
 from media.dialogue import CAIM_DIALOGUE
+from media.transcode import compress_video_to_limit
 
 MIB = 1024 * 1024
 DEFAULT_LIMIT = int(19.8 * MIB)
@@ -451,7 +453,8 @@ class TestUploadLimit(UploadTestCase):
         for boost_level, limit in BOT_LIMITS.items():
             with self.subTest(boost_level=boost_level):
                 await self.post(boost_level, ("clip.mp4", limit + 1))
-                self.assertEqual(self.compress.await_args.args[1], int(limit * 0.85))
+                sizes = self.compress.await_args.args[1:]
+                self.assertEqual(sizes, (int(limit * 0.85), limit))
 
     async def test_default_limit_batches_fit_the_documented_request_maximum(self):
         for sizes in ((1, 18), (19, 19), (9, 9, 9, 1)):
@@ -469,6 +472,48 @@ class TestUploadLimit(UploadTestCase):
         files = [("1.gif", MIB), ("2.gif", 48 * MIB), ("3.gif", MIB)]
         status = await self.post(2, *files, rejects=request_over_25_mib)
         self.assertEqual((status, self.posted), ("partial", [files[0], files[2]]))
+
+
+class TestEncodedVideoSize(unittest.IsolatedAsyncioTestCase):
+    async def encode(self, encoded_size: int, *limits: int) -> int | None:
+        """Runs the real compression with a fake ffmpeg that writes encoded_size bytes."""
+        probe = {"format": {"duration": "2"}, "streams": [{"codec_type": "video"}]}
+        ffprobe = SimpleNamespace(
+            communicate=AsyncMock(return_value=(json.dumps(probe).encode(), b""))
+        )
+
+        async def ffmpeg(cmd, timeout):
+            if cmd[-1] != os.devnull:
+                with open(cmd[-1], "wb") as fp:
+                    fp.truncate(encoded_size)
+            return 0, ""
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("media.transcode.shutil.which", return_value="tool"),
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=ffprobe)),
+            patch("media.transcode._run_proc", ffmpeg),
+        ):
+            source = Path(tmp) / "clip.mp4"
+            with source.open("wb") as fp:
+                fp.truncate(limits[0] + 1)
+            result = await compress_video_to_limit(source, *limits)
+            kept = None if result is None else result.stat().st_size
+            self.assertEqual(len(list(Path(tmp).iterdir())), 1 if kept is None else 2)
+            return kept
+
+    async def test_a_result_between_target_and_limit_is_kept(self):
+        target, limit = 850_000, 1_000_000
+        for size in (target, target + 1, limit):
+            with self.subTest(size=size):
+                self.assertEqual(await self.encode(size, target, limit), size)
+        for size in (0, limit + 1):
+            with self.subTest(size=size):
+                self.assertIsNone(await self.encode(size, target, limit))
+
+    async def test_without_a_limit_the_target_decides(self):
+        self.assertEqual(await self.encode(850_000, 850_000), 850_000)
+        self.assertIsNone(await self.encode(850_001, 850_000))
 
 
 if __name__ == "__main__":

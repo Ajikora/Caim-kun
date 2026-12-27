@@ -87,8 +87,13 @@ async def _run_proc(cmd: list[str], timeout: float = 90.0) -> tuple[int, str]:
         return -1, "timed out"
 
 
-async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None:
-    """Compresses an oversized video into a Discord-friendly H.264 MP4 under max_bytes."""
+async def compress_video_to_limit(
+    src_path: Path, max_bytes: int, accept_bytes: int | None = None
+) -> Path | None:
+    """Compresses an oversized video into a Discord-friendly H.264 MP4 under max_bytes.
+
+    A result over max_bytes is still kept if it is no larger than accept_bytes.
+    """
     if not src_path.exists() or src_path.stat().st_size <= max_bytes:
         return src_path
 
@@ -219,7 +224,8 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             out_path.unlink(missing_ok=True)
             return None
 
-    if out_path.exists() and 0 < out_path.stat().st_size <= max_bytes:
+    accept_bytes = accept_bytes or max_bytes
+    if out_path.exists() and 0 < out_path.stat().st_size <= accept_bytes:
         logger.info(
             f"[Media] Compressed {src_path.name} from "
             f"{src_path.stat().st_size / (1024 * 1024):.1f} MB to "

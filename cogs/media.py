@@ -2017,7 +2017,9 @@ class MediaCog(commands.Cog):
                             and f.stat().st_size > max_bytes
                         ):
                             # ffmpeg can overshoot its target, so aim below the limit
-                            shrunk = await compress_video_to_limit(f, int(max_bytes * 0.85))
+                            shrunk = await compress_video_to_limit(
+                                f, int(max_bytes * 0.85), max_bytes
+                            )
                             return shrunk if shrunk is not None else f
                         return await asyncio.to_thread(
                             optimize_image, f, max_bytes, min(target_bytes, max_bytes)
