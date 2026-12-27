@@ -7,6 +7,7 @@ maximum per request. Which of them applies on boosted servers is unknown, so the
 
 import asyncio
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -25,6 +26,14 @@ MIB = 1024 * 1024
 DEFAULT_LIMIT = int(19.8 * MIB)
 # Boost level (None for a direct message) -> largest file Discord accepts from a bot
 DISCORD_LIMITS = {None: 20 * MIB, 0: 20 * MIB, 1: 20 * MIB, 2: 50 * MIB, 3: 100 * MIB}
+# Largest file the bot sends; it stays 0.2 MiB below the default limit
+BOT_LIMITS = {
+    None: DEFAULT_LIMIT,
+    0: DEFAULT_LIMIT,
+    1: DEFAULT_LIMIT,
+    2: 50 * MIB,
+    3: 100 * MIB,
+}
 
 
 def request_over_25_mib(sizes: list[int]) -> bool:
@@ -417,6 +426,49 @@ class TestSplitPosts(UploadTestCase):
                     for name, _ in self.posted:
                         self.assertTrue(name.startswith("SPOILER_"), name)
                     self.assertEqual(set(self.embeds_suppressed), {True})
+
+
+class TestUploadLimit(UploadTestCase):
+    async def test_files_up_to_the_limit_are_posted_unchanged(self):
+        cases = [(level, "anim.gif", size) for level, size in BOT_LIMITS.items()]
+        cases += [(0, "art.png", DEFAULT_LIMIT), (0, "long.mp4", DEFAULT_LIMIT)]
+        for boost_level, name, size in cases:
+            with self.subTest(boost_level=boost_level, file=name):
+                status = await self.post(boost_level, (name, size))
+                self.assertEqual((status, self.posted), ("ok", [(name, size)]))
+        self.compress.assert_not_awaited()
+
+    async def test_files_over_the_limit_are_refused_and_the_reply_states_it(self):
+        for boost_level, limit in BOT_LIMITS.items():
+            for size in {limit + 1, DISCORD_LIMITS[boost_level] + 1}:
+                with self.subTest(boost_level=boost_level, size=size):
+                    status = await self.post(boost_level, ("anim.gif", size))
+                    self.assertEqual((status, self.attempts), ("failed", []))
+                    stated = re.search(r"\*\*([\d.]+) MiB\*\*", self.replies[-1])
+                    self.assertEqual(int(float(stated.group(1)) * MIB), limit)
+
+    async def test_videos_over_the_limit_are_compressed_to_85_percent_of_it(self):
+        for boost_level, limit in BOT_LIMITS.items():
+            with self.subTest(boost_level=boost_level):
+                await self.post(boost_level, ("clip.mp4", limit + 1))
+                self.assertEqual(self.compress.await_args.args[1], int(limit * 0.85))
+
+    async def test_default_limit_batches_fit_the_documented_request_maximum(self):
+        for sizes in ((1, 18), (19, 19), (9, 9, 9, 1)):
+            with self.subTest(sizes=sizes):
+                files = [(f"{i}.gif", mib * MIB) for i, mib in enumerate(sizes)]
+                status = await self.post(0, *files)
+                self.assertEqual((status, self.posted), ("ok", files))
+                self.assertFalse(any(map(request_over_25_mib, self.attempts)))
+
+    async def test_a_boosted_upload_still_arrives_if_only_25_mib_are_accepted(self):
+        for name, size in (("art.png", 44 * MIB), ("art.png", 50 * MIB)):
+            with self.subTest(size=size):
+                status = await self.post(2, (name, size), rejects=request_over_25_mib)
+                self.assertEqual((status, self.posted[0][0]), ("ok", "art_opt.webp"))
+        files = [("1.gif", MIB), ("2.gif", 48 * MIB), ("3.gif", MIB)]
+        status = await self.post(2, *files, rejects=request_over_25_mib)
+        self.assertEqual((status, self.posted), ("partial", [files[0], files[2]]))
 
 
 if __name__ == "__main__":

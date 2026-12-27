@@ -1720,7 +1720,7 @@ class MediaCog(commands.Cog):
             else DEFAULT_DM_UPLOAD_LIMIT
         )
         max_batch_bytes = int(guild_limit * 0.90)
-        max_file_bytes = int(guild_limit * 0.85)
+        max_file_bytes = int(guild_limit)
         max_file_mb = max(1, int(guild_limit / (1024 * 1024)))
         is_bilibili = host_matches(url, ("bilibili.com", "b23.tv"))
         session = self.get_http_session()
@@ -2002,9 +2002,9 @@ class MediaCog(commands.Cog):
                 )
                 if tracker.msg is not None or raw_mb > 15 or has_oversized_video:
                     status_label = (
-                        f"⏳ Compressing video ({raw_mb:.1f} MB)..."
+                        f"⏳ Compressing video ({raw_mb:.1f} MiB)..."
                         if has_oversized_video and len(files) == 1
-                        else f"⏳ Optimizing {len(files)} files ({raw_mb:.1f} MB total)..."
+                        else f"⏳ Optimizing {len(files)} files ({raw_mb:.1f} MiB total)..."
                     )
                     await tracker.update(status_label, force=True)
 
@@ -2016,7 +2016,8 @@ class MediaCog(commands.Cog):
                             f.suffix.lower() in VIDEO_EXTS
                             and f.stat().st_size > max_bytes
                         ):
-                            shrunk = await compress_video_to_limit(f, max_bytes)
+                            # ffmpeg can overshoot its target, so aim below the limit
+                            shrunk = await compress_video_to_limit(f, int(max_bytes * 0.85))
                             return shrunk if shrunk is not None else f
                         return await asyncio.to_thread(
                             optimize_image, f, max_bytes, min(target_bytes, max_bytes)
@@ -2059,7 +2060,10 @@ class MediaCog(commands.Cog):
                 if not processed_files:
                     return await _report_nothing_fits(
                         get_caim_line(
-                            mode, "too_large", user=user_name, limit=max_file_mb
+                            mode,
+                            "too_large",
+                            user=user_name,
+                            limit=f"{guild_limit / (1024 * 1024):g}",
                         )
                     )
 
@@ -2148,7 +2152,7 @@ class MediaCog(commands.Cog):
                         ):
                             t_shrink = time.monotonic()
                             smaller = await _optimize_one(
-                                batch[0], int(DEFAULT_DM_UPLOAD_LIMIT * 0.85)
+                                batch[0], int(DEFAULT_DM_UPLOAD_LIMIT)
                             )
                             recovery_seconds += time.monotonic() - t_shrink
                             if smaller.stat().st_size <= DEFAULT_DM_UPLOAD_LIMIT:
