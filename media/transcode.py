@@ -20,6 +20,23 @@ GALLERY_TARGET_FILE_BYTES = int(1.5 * 1024 * 1024)
 DEFAULT_DM_UPLOAD_LIMIT = 19.8 * 1024 * 1024
 
 
+def _claim_output(path: Path) -> Path:
+    """Creates an empty file to write a result to: path, or a numbered name if that is taken.
+
+    Another gallery file or a conversion running at the same time may use the name already.
+    Creating the file settles that by the disk's own rules, so on Windows case is ignored.
+    """
+    candidate = path
+    number = 1
+    while True:
+        try:
+            candidate.touch(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            number += 1
+            candidate = path.with_name(f"{path.stem}_{number}{path.suffix}")
+
+
 def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
     """Converts heavy PNGs/oversized images to WebP, or JPEG for ultra-tall images (>16383px)."""
     size = path.stat().st_size
@@ -35,12 +52,12 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
             if use_jpeg:
                 if img.mode != "RGB":
                     img = img.convert("RGB")
-                out_path = path.with_name(f"{path.stem}_opt.jpg")
+                out_path = _claim_output(path.with_name(f"{path.stem}_opt.jpg"))
                 scale = min(1.0, 65500 / max_dim)
             else:
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-                out_path = path.with_name(f"{path.stem}_opt.webp")
+                out_path = _claim_output(path.with_name(f"{path.stem}_opt.webp"))
                 scale = 1.0
 
             quality = 88
@@ -162,8 +179,6 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
     else:
         vf_filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
-    out_path = src_path.with_name(f"{src_path.stem}_compressed.mp4")
-
     with tempfile.TemporaryDirectory(prefix="caim_pass_") as pass_dir:
         passlog = str(Path(pass_dir) / "ffmpeg2pass")
 
@@ -211,6 +226,7 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             pass2_cmd += ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2"]
         else:
             pass2_cmd += ["-an"]
+        out_path = _claim_output(src_path.with_name(f"{src_path.stem}_compressed.mp4"))
         pass2_cmd += ["-movflags", "+faststart", str(out_path)]
 
         rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
