@@ -109,34 +109,9 @@ def load_maintenance_state() -> dict:
     return {"enabled": False, "reason": ""}
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Writes text atomically via a temporary file in the target directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.stem}_",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
 def save_maintenance_state(enabled: bool, reason: str = "") -> None:
     """Persists maintenance mode state to config/maintenance.json."""
-    _atomic_write_text(
-        MAINTENANCE_FILE,
-        json.dumps({"enabled": enabled, "reason": reason}, indent=2),
-    )
+    _atomic_write_json(MAINTENANCE_FILE, {"enabled": enabled, "reason": reason})
 
 
 def load_ignored_channels() -> set[int]:
@@ -155,10 +130,7 @@ def load_ignored_channels() -> set[int]:
 
 def save_ignored_channels(channel_ids: set[int]) -> None:
     """Persists ignored channel IDs to config/ignored_channels.json."""
-    _atomic_write_text(
-        IGNORED_CHANNELS_FILE,
-        json.dumps(sorted(channel_ids), indent=2),
-    )
+    _atomic_write_json(IGNORED_CHANNELS_FILE, sorted(channel_ids))
 
 
 def _atomic_write_json(path: Path, payload: dict | list) -> None:
