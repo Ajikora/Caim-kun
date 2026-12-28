@@ -45,8 +45,14 @@ CAIM_DIALOGUE = {
             "I waited 2 minutes and had to give up, {user}... That video is way too big! ( ｡ •̀ ᴖ •́ ｡)",
         ],
         "too_large": [
-            "Whoa, that file is way over this server's **{limit} MB** limit, {user}! Even compressing it couldn't squeeze it in. (·•᷄‎ࡇ•᷅ )",
-            "Sorry {user}, Discord won't let me upload anything over **{limit} MB** here! =͟͟͞(꒪ᗜ꒪ ‧̣̥̇)",
+            "Whoa, that file is way over the **{limit} MiB** I can upload here, {user}! Even compressing it couldn't squeeze it in. (·•᷄‎ࡇ•᷅ )",
+            "Sorry {user}, I can't upload anything over **{limit} MiB** here! =͟͟͞(꒪ᗜ꒪ ‧̣̥̇)",
+        ],
+        "rejected": [
+            "Aww, Discord turned that upload down as too large, {user}! (；´Д｀)",
+        ],
+        "partial": [
+            "I got **{posted} of {total}** files up, {user}, but {reason}! (・_・;)",
         ],
         "greet": [
             "Hi, {user}! Hanged Man's with me, and I'm wide awake and ready to go!  (. ❛ ᴗ ❛.) ",
@@ -102,8 +108,14 @@ CAIM_DIALOGUE = {
             "Sigh... Two minutes and still not done. I'm cutting it off here, {user}. Next time, maybe link a smaller video. ( – ⌓ – )",
         ],
         "too_large": [
-            "Sigh... Every file exceeded this server's **{limit} MB** limit, {user}. Take it up with Discord. (  -᷅ ⤙ -᷄ )",
-            "Too big for this server's **{limit} MB** cap, {user}. Even I can't bend Discord's upload rules. (⇀‸↼‶)",
+            "Sigh... Every file exceeded the **{limit} MiB** I can upload here, {user}. Take it up with Discord. (  -᷅ ⤙ -᷄ )",
+            "Too big for my **{limit} MiB** upload cap here, {user}. Even I can't bend Discord's upload rules. (⇀‸↼‶)",
+        ],
+        "rejected": [
+            "Discord rejected that upload as too large, {user}. Take it up with them. (￣ヘ￣)",
+        ],
+        "partial": [
+            "Sigh... **{posted} of {total}** files posted, {user}, but {reason}. (¬_¬)",
         ],
         "greet": [
             "Sigh... Yes, I'm alive, {user}. You don't need to poke me to check. (¬_¬)",

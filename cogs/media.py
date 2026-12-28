@@ -97,6 +97,8 @@ logger = logging.getLogger("caim.media")
 
 CONCURRENT_DOWNLOADS = 6
 MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024
+# Once shrinking rejected files has taken this long, a post skips further ones
+MAX_RECOVERY_SECONDS = 120
 
 
 class MediaCog(commands.Cog):
@@ -1339,7 +1341,8 @@ class MediaCog(commands.Cog):
                 if mode == "happy"
                 else "Done. Embedded it. ( ￣っ￣)"
             )
-        if "forbidden" in statuses and "ok" not in statuses:
+        posted = "ok" in statuses or "partial" in statuses
+        if "forbidden" in statuses and not posted:
             return (
                 "I couldn't post in this channel/DM—I'm missing permission to send messages or attach files here! (；´Д｀)"
                 if mode == "happy"
@@ -1347,11 +1350,11 @@ class MediaCog(commands.Cog):
             )
         if all(s == "cancelled" for s in statuses):
             return "Cancelled."
-        if "ok" in statuses:
+        if posted:
             return (
-                "Finished! Most of it went through, though at least one link hit a snag. (・_・;)"
+                "Finished! Some of it went through, but not everything did. (・_・;)"
                 if mode == "happy"
-                else "Done, though at least one link didn't make it through. (¬_¬)"
+                else "Done, though not everything made it through. (¬_¬)"
             )
         return (
             "Aww, I couldn't pull any media from that link! (；´Д｀)"
@@ -1685,7 +1688,7 @@ class MediaCog(commands.Cog):
         delete_user_id: int | None = None,
         ack_line: str | None = None,
         mode: str | None = None,
-    ) -> Literal["ok", "forbidden", "failed", "cancelled"]:
+    ) -> Literal["ok", "partial", "forbidden", "failed", "cancelled"]:
         effective_author_id = (
             delete_user_id if delete_user_id is not None else message.author.id
         )
@@ -1709,6 +1712,7 @@ class MediaCog(commands.Cog):
             await tracker.update(f"⏳ {ack_line}", force=True)
         tracker.start_watchdog(mode, user_name)
         prompted = False
+        posted = 0
 
         guild_limit = (
             max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
@@ -1716,7 +1720,7 @@ class MediaCog(commands.Cog):
             else DEFAULT_DM_UPLOAD_LIMIT
         )
         max_batch_bytes = int(guild_limit * 0.90)
-        max_file_bytes = int(guild_limit * 0.85)
+        max_file_bytes = int(guild_limit)
         max_file_mb = max(1, int(guild_limit / (1024 * 1024)))
         is_bilibili = host_matches(url, ("bilibili.com", "b23.tv"))
         session = self.get_http_session()
@@ -1998,22 +2002,27 @@ class MediaCog(commands.Cog):
                 )
                 if tracker.msg is not None or raw_mb > 15 or has_oversized_video:
                     status_label = (
-                        f"⏳ Compressing video ({raw_mb:.1f} MB)..."
+                        f"⏳ Compressing video ({raw_mb:.1f} MiB)..."
                         if has_oversized_video and len(files) == 1
-                        else f"⏳ Optimizing {len(files)} files ({raw_mb:.1f} MB total)..."
+                        else f"⏳ Optimizing {len(files)} files ({raw_mb:.1f} MiB total)..."
                     )
                     await tracker.update(status_label, force=True)
 
-                async def _optimize_one(f: Path) -> Path:
+                async def _optimize_one(
+                    f: Path, max_bytes: int = max_file_bytes
+                ) -> Path:
                     try:
                         if (
                             f.suffix.lower() in VIDEO_EXTS
-                            and f.stat().st_size > max_file_bytes
+                            and f.stat().st_size > max_bytes
                         ):
-                            shrunk = await compress_video_to_limit(f, max_file_bytes)
+                            # ffmpeg can overshoot its target, so aim below the limit
+                            shrunk = await compress_video_to_limit(
+                                f, int(max_bytes * 0.85), max_bytes
+                            )
                             return shrunk if shrunk is not None else f
                         return await asyncio.to_thread(
-                            optimize_image, f, max_file_bytes, target_bytes
+                            optimize_image, f, max_bytes, min(target_bytes, max_bytes)
                         )
                     except Exception as e:
                         logger.warning(f"[Media] Optimization error for {f.name}: {e}")
@@ -2034,7 +2043,7 @@ class MediaCog(commands.Cog):
                     f"in {time.monotonic() - t2:.1f}s"
                 )
 
-                if not processed_files:
+                async def _report_nothing_fits(line: str) -> Literal["ok", "failed"]:
                     if is_bilibili and await self.post_bilibili_embed_fallback(
                         message,
                         url,
@@ -2047,13 +2056,18 @@ class MediaCog(commands.Cog):
                     if synthetic_source:
                         await tracker.delete()
                     else:
-                        await tracker.update(
-                            get_caim_line(
-                                mode, "too_large", user=user_name, limit=max_file_mb
-                            ),
-                            force=True,
-                        )
+                        await tracker.update(line, force=True)
                     return "failed"
+
+                if not processed_files:
+                    return await _report_nothing_fits(
+                        get_caim_line(
+                            mode,
+                            "too_large",
+                            user=user_name,
+                            limit=f"{guild_limit / (1024 * 1024):g}",
+                        )
+                    )
 
                 batches: list[list[Path]] = []
                 current_batch: list[Path] = []
@@ -2079,119 +2093,88 @@ class MediaCog(commands.Cog):
                     message.guild.id if message.guild else None,
                 )
                 allow_embed = bool(preview_urls) and not is_spoiler
-                uploaded_any = False
                 batch_msg_ids: list[int] = []
+                skipped = len(files) - len(processed_files)
+                last_sent: discord.Message | None = None
+                has_view = False
+                recovery_seconds = 0.0
 
-                if caption_pos == "above":
-                    if len(batches) == 1:
-                        if not is_deleted():
-                            if tracker.msg is not None:
-                                await tracker.update(
-                                    f"⏳ Uploading to Discord ({len(batches[0])} files)...",
-                                    force=True,
-                                )
-                            t_up = time.monotonic()
-                            discord_files = [
-                                discord.File(str(path), spoiler=is_spoiler)
-                                for path in batches[0]
-                            ]
-                            header_view = SourceLinkView(
+                queue = deque(batches)
+                while queue and not is_deleted():
+                    batch = queue.popleft()
+                    if tracker.msg is not None or len(batches) > 1:
+                        number = len(batch_msg_ids) + 1
+                        total = number + len(queue)
+                        label = f"batch {number}/{total} " if total > 1 else ""
+                        await tracker.update(
+                            f"⏳ Uploading {label}to Discord ({len(batch)} files)...",
+                            force=True,
+                        )
+
+                    # Caption above: header on the first message, buttons on the last one
+                    extras: dict = {"suppress_embeds": True}
+                    if caption_pos == "above":
+                        if not batch_msg_ids:
+                            extras.update(
+                                content=header, suppress_embeds=not allow_embed
+                            )
+                        if not queue:
+                            extras["view"] = SourceLinkView(
                                 url,
                                 author_id=effective_author_id,
                                 source_msg_id=effective_source_id,
                                 cog=self,
+                                extra_msg_ids=batch_msg_ids,
                             )
-                            sent = await message.channel.send(
-                                content=header,
-                                files=discord_files,
-                                view=header_view,
-                                suppress_embeds=not allow_embed,
-                            )
-                            if not synthetic_source:
-                                await self.record_bot_message(message.id, sent)
-                            logger.info(
-                                f"[Media] Uploaded 1/1 batch in {time.monotonic() - t_up:.1f}s"
-                            )
-                            uploaded_any = True
-                    else:
-                        for idx, batch in enumerate(batches):
-                            if is_deleted():
-                                break
-                            if tracker.msg is not None or len(batches) > 1:
-                                await tracker.update(
-                                    f"⏳ Uploading batch {idx + 1}/{len(batches)} to Discord "
-                                    f"({len(batch)} files)...",
-                                    force=True,
-                                )
-                            t_up = time.monotonic()
-                            discord_files = [
+                    t_up = time.monotonic()
+                    try:
+                        last_sent = await message.channel.send(
+                            files=[
                                 discord.File(str(path), spoiler=is_spoiler)
                                 for path in batch
-                            ]
-                            if idx == 0:
-                                sent = await message.channel.send(
-                                    content=header,
-                                    files=discord_files,
-                                    suppress_embeds=not allow_embed,
-                                )
-                                batch_msg_ids.append(sent.id)
-                            elif idx == len(batches) - 1:
-                                header_view = SourceLinkView(
-                                    url,
-                                    author_id=effective_author_id,
-                                    source_msg_id=effective_source_id,
-                                    cog=self,
-                                    extra_msg_ids=batch_msg_ids,
-                                )
-                                sent = await message.channel.send(
-                                    files=discord_files,
-                                    view=header_view,
-                                    suppress_embeds=True,
-                                )
-                                batch_msg_ids.append(sent.id)
-                            else:
-                                sent = await message.channel.send(
-                                    files=discord_files,
-                                    suppress_embeds=True,
-                                )
-                                batch_msg_ids.append(sent.id)
-
-                            if not synthetic_source:
-                                await self.record_bot_message(message.id, sent)
-                            logger.info(
-                                f"[Media] Uploaded batch {idx + 1}/{len(batches)} "
-                                f"in {time.monotonic() - t_up:.1f}s"
-                            )
-                            uploaded_any = True
-                else:
-                    for idx, batch in enumerate(batches):
-                        if is_deleted():
-                            break
-                        if tracker.msg is not None or len(batches) > 1:
-                            await tracker.update(
-                                f"⏳ Uploading batch {idx + 1}/{len(batches)} to Discord "
-                                f"({len(batch)} files)...",
-                                force=True,
-                            )
-                        t_up = time.monotonic()
-                        discord_files = [
-                            discord.File(str(path), spoiler=is_spoiler)
-                            for path in batch
-                        ]
-                        sent = await message.channel.send(
-                            files=discord_files,
-                            suppress_embeds=True,
+                            ],
+                            **extras,
                         )
-                        if not synthetic_source:
-                            await self.record_bot_message(message.id, sent)
-                        batch_msg_ids.append(sent.id)
+                    except discord.HTTPException as e:
+                        if e.status != 413:
+                            raise
+                        batch_mb = sum(p.stat().st_size for p in batch) / (1024 * 1024)
                         logger.info(
-                            f"[Media] Uploaded batch {idx + 1}/{len(batches)} "
-                            f"in {time.monotonic() - t_up:.1f}s"
+                            f"[Media] Discord rejected {len(batch)} files "
+                            f"({batch_mb:.1f} MiB) as too large"
                         )
-                        uploaded_any = True
+                        if len(batch) > 1:
+                            middle = len(batch) // 2
+                            queue.extendleft((batch[middle:], batch[:middle]))
+                            continue
+                        # A boosted server may accept less than its limit: try the default one
+                        if (
+                            batch[0].stat().st_size > DEFAULT_DM_UPLOAD_LIMIT
+                            and recovery_seconds < MAX_RECOVERY_SECONDS
+                        ):
+                            t_shrink = time.monotonic()
+                            smaller = await _optimize_one(
+                                batch[0], int(DEFAULT_DM_UPLOAD_LIMIT)
+                            )
+                            recovery_seconds += time.monotonic() - t_shrink
+                            if smaller.stat().st_size <= DEFAULT_DM_UPLOAD_LIMIT:
+                                queue.appendleft([smaller])
+                                continue
+                        skipped += 1
+                        continue
 
-                    if uploaded_any and not is_deleted():
+                    posted += len(batch)
+                    batch_msg_ids.append(last_sent.id)
+                    has_view = "view" in extras
+                    if not synthetic_source:
+                        await self.record_bot_message(message.id, last_sent)
+                    logger.info(
+                        f"[Media] Uploaded {len(batch)} files "
+                        f"in {time.monotonic() - t_up:.1f}s"
+                    )
+
+                if posted and not is_deleted():
+                    if not has_view:
                         header_view = SourceLinkView(
                             url,
                             author_id=effective_author_id,
@@ -2199,23 +2182,47 @@ class MediaCog(commands.Cog):
                             cog=self,
                             extra_msg_ids=batch_msg_ids,
                         )
-                        sent_header = await message.channel.send(
-                            content=header,
-                            view=header_view,
-                            suppress_embeds=not allow_embed,
-                        )
-                        if not synthetic_source:
-                            await self.record_bot_message(message.id, sent_header)
-
-                if uploaded_any and not is_deleted():
+                        if caption_pos == "above":  # the last batch was rejected
+                            try:
+                                await last_sent.edit(view=header_view)
+                            except discord.HTTPException:
+                                pass
+                        else:
+                            sent_header = await message.channel.send(
+                                content=header,
+                                view=header_view,
+                                suppress_embeds=not allow_embed,
+                            )
+                            if not synthetic_source:
+                                await self.record_bot_message(message.id, sent_header)
                     if not synthetic_source:
                         try:
                             await message.edit(suppress=True)
                         except discord.HTTPException:
                             pass
-                    await tracker.delete()
-                    return "ok"
+                    if not skipped:
+                        await tracker.delete()
+                        return "ok"
+                    if synthetic_source:
+                        await tracker.delete()
+                    else:
+                        await tracker.update(
+                            get_caim_line(
+                                mode,
+                                "partial",
+                                user=user_name,
+                                posted=posted,
+                                total=len(files),
+                                reason="the rest were too large to upload here",
+                            ),
+                            force=True,
+                        )
+                    return "partial"
 
+                if not posted and not is_deleted():
+                    return await _report_nothing_fits(
+                        get_caim_line(mode, "rejected", user=user_name)
+                    )
                 await tracker.delete()
                 return "cancelled"
 
@@ -2235,7 +2242,19 @@ class MediaCog(commands.Cog):
             if synthetic_source:
                 await tracker.delete()
             elif not is_deleted():
-                if "timed out" in str(e).lower():
+                if posted:
+                    await tracker.update(
+                        get_caim_line(
+                            mode,
+                            "partial",
+                            user=user_name,
+                            posted=posted,
+                            total=len(files),
+                            reason="then something went wrong",
+                        ),
+                        force=True,
+                    )
+                elif "timed out" in str(e).lower():
                     await tracker.update(
                         get_caim_line(mode, "timeout_dl", user=user_name), force=True
                     )
@@ -2244,7 +2263,7 @@ class MediaCog(commands.Cog):
                         get_caim_line(mode, "fail", user=user_name),
                         force=True,
                     )
-            return "failed"
+            return "partial" if posted else "failed"
         finally:
             if sem_held:
                 self.download_semaphore.release()
