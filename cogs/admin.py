@@ -984,11 +984,24 @@ class AdminCog(commands.Cog):
         tail = "\n".join(all_lines[-lines:])
         if len(tail) > 1900:
             tail = tail[-1900:]
-        await ctx.reply(
-            f"```log\n{tail or '(empty)'}\n```",
-            mention_author=False,
-            ephemeral=True,
-        )
+        content = f"```log\n{tail or '(empty)'}\n```"
+
+        if ctx.interaction:
+            # ctx.reply would post to the channel if the interaction counts as expired.
+            await ctx.interaction.response.send_message(content, ephemeral=True)
+            return
+
+        # Replies to !logs are public in a server, so the log only ever goes out by DM.
+        try:
+            await ctx.author.send(content)
+        except discord.HTTPException:
+            await ctx.reply(
+                "I couldn't DM you the log. Use `/logs` to see it privately.",
+                mention_author=False,
+            )
+            return
+        if ctx.guild:
+            await ctx.reply("I sent you the log in a DM.", mention_author=False)
 
     @commands.hybrid_command(
         name="testmsg",
