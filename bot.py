@@ -1,5 +1,6 @@
 import logging
 import os
+import signal
 import time
 
 import aiohttp
@@ -51,11 +52,33 @@ class PersonalBot(commands.Bot):
         await super().close()
 
 
+def _stop_like_ctrl_c(signum, frame):
+    signal.signal(signum, signal.SIG_IGN)  # a closing terminal can send it twice
+    ctrl_c = signal.getsignal(signal.SIGINT)
+    if not callable(ctrl_c):
+        raise KeyboardInterrupt
+    ctrl_c(signal.SIGINT, frame)
+
+
+def handle_stop_signals():
+    """Makes kill and closing the terminal stop the bot as Ctrl+C does.
+
+    Downloads run in their own session on Linux and macOS, so only the bot gets
+    these signals and has to stop them.
+    """
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)  # Windows has no SIGHUP
+        # Anything but the default was set on purpose, as nohup does.
+        if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+            signal.signal(signum, _stop_like_ctrl_c)
+
+
 def main():
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise ValueError("DISCORD_TOKEN not found in .env file.")
     bot = PersonalBot()
+    handle_stop_signals()
     bot.run(token)
 
 
