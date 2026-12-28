@@ -31,22 +31,17 @@ logger = logging.getLogger("caim.state")
 _COOKIE_CACHE: dict[Path, tuple[int, list[tuple[str, str, str]]]] = {}
 
 
-class _ConsoleStream:
-    def __init__(self, stream):
+class _ConsoleFormatter(logging.Formatter):
+    """Escapes characters the stream cannot encode, which would otherwise lose the whole line."""
+
+    def __init__(self, fmt: str, stream) -> None:
+        super().__init__(fmt)
         self.stream = stream
 
-    def write(self, text):
-        try:
-            return self.stream.write(text)
-        except UnicodeEncodeError as error:
-            encoding = getattr(self.stream, "encoding", None) or error.encoding
-            escaped = text.encode(encoding, "backslashreplace").decode(encoding)
-            return self.stream.write(escaped)
-
-    def flush(self):
-        flush = getattr(self.stream, "flush", None)
-        if flush is not None:
-            flush()
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        encoding = getattr(self.stream, "encoding", None) or "utf-8"
+        return text.encode(encoding, "backslashreplace").decode(encoding)
 
 
 def setup_logging() -> logging.Logger:
@@ -82,8 +77,8 @@ def setup_logging() -> logging.Logger:
                 break
 
     if not has_stream:
-        stream_handler = logging.StreamHandler(_ConsoleStream(sys.stdout))
-        stream_handler.setFormatter(logging.Formatter("%(message)s"))
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(_ConsoleFormatter("%(message)s", sys.stdout))
         caim_logger.addHandler(stream_handler)
 
     if file_handler is not None:
