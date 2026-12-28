@@ -1,6 +1,5 @@
 import asyncio
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -33,20 +32,23 @@ if then == "wait":
     link.recv(1)
 """
 # The real bot.main() without a login: start() only runs a download. Once a file
-# appears it gets the signal twice, as from a closing terminal; the download gets none.
+# appears the bot gets the signals, all during its shutdown; the download gets none.
 BOT = """
 import asyncio, os, signal, sys
 import dotenv, media.state
 dotenv.load_dotenv = media.state.setup_logging = lambda: None
+if not hasattr(signal, "SIGHUP"):
+    signal.SIGHUP = signal.SIGBREAK  # stands in for it on Windows
 import bot
 from media.process import run_process
 async def start(self, *args, **kwargs):
-    signum, go, _, *cmd = sys.argv[1:]
+    names, go, _, *cmd = sys.argv[1:]
     download = asyncio.create_task(run_process(cmd, 60))
     while not os.path.exists(go):
         await asyncio.sleep(0.02)
-    for delay in (0, 0.05):
-        asyncio.get_running_loop().call_later(delay, signal.raise_signal, int(signum))
+    for i, name in enumerate(names.split("+")):
+        signum = getattr(signal, "SIG" + name)
+        asyncio.get_running_loop().call_later(i * 0.05, signal.raise_signal, signum)
     await asyncio.sleep(30)
 close = bot.PersonalBot.close
 async def slow_close(self):
@@ -57,6 +59,30 @@ bot.PersonalBot.start, bot.PersonalBot.close = start, slow_close
 if sys.argv[3] == "background":  # scripts start background jobs with Ctrl+C ignored
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 bot.main()
+"""
+# What a stop signal does if it was ignored, or had its own handler, before.
+SIGNALS = """
+import signal
+import dotenv, media.state
+dotenv.load_dotenv = media.state.setup_logging = lambda: None
+hangup = getattr(signal, "SIGHUP", None) or signal.SIGBREAK
+signal.SIGHUP = hangup  # Windows has none
+import bot
+def install(previous):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(hangup, previous)
+    bot.handle_stop_signals()
+install(signal.SIG_IGN)
+signal.raise_signal(hangup)
+print("ignored")
+install(lambda *_: print("custom"))
+try:
+    signal.raise_signal(signal.SIGTERM)
+except KeyboardInterrupt:
+    print("stopped")
+signal.raise_signal(hangup)
+signal.raise_signal(signal.SIGTERM)
+print("still stopping")
 """
 SLEEP = [sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"]
 URL = "https://example.com/post"
@@ -118,6 +144,21 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         self.held.unlink()  # fails on Windows while the helper has it open
         for name, link in zip(("downloader", "helper"), links):
             self.assertTrue(await self.ended(link), f"{name} still running")
+
+    def record_processes(self):
+        procs = []
+
+        async def launch(*cmd, **options):
+            procs.append(await spawn(*cmd, **options))
+            return procs[-1]
+
+        recording = patch.object(asyncio, "create_subprocess_exec", launch)
+        recording.start()
+        self.addCleanup(recording.stop)
+        return procs
+
+    def assert_pipes_closed(self, proc):
+        self.assertTrue(proc.stdout.at_eof() and proc.stderr.at_eof(), "a pipe is still open")
 
     def callers(self):
         """Every use of an external program: name, time limit, result on a timeout, call."""
@@ -234,19 +275,13 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_stopped(links)
 
     async def test_pipe_error_stops_downloader_and_helper(self):
-        procs = []
-
-        async def launch(*cmd, **options):
-            procs.append(await spawn(*cmd, **options))
-            return procs[0]
-
-        with patch.object(asyncio, "create_subprocess_exec", launch):
-            task = asyncio.create_task(process.run_process(self.downloader(), 60))
-            links = await self.started()
-            error = OSError("pipe read failed")
-            procs[0].stdout.set_exception(error)
-            with self.assertRaises(OSError) as raised:
-                await task
+        procs = self.record_processes()
+        task = asyncio.create_task(process.run_process(self.downloader(), 60))
+        links = await self.started()
+        error = OSError("pipe read failed")
+        procs[0].stdout.set_exception(error)
+        with self.assertNoLogs("caim.process"), self.assertRaises(OSError) as raised:
+            await task
         self.assertIs(raised.exception, error)
         await self.assert_stopped(links)
 
@@ -285,13 +320,72 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.ended(downloader))
         self.assertFalse(task.done(), "the helper still has the output pipes")
         self.skipped += 60
-        with patch("media.process.subprocess.run") as taskkill:
-            with self.assertRaises(TimeoutError):
-                await asyncio.wait_for(task, process.CLEANUP_TIMEOUT * 3)
-        taskkill.assert_not_called()
-        if os.name != "nt":
-            # On Windows nothing links the helper to a downloader that is already gone.
+        if os.name == "nt":
+            # Nothing links the helper to a downloader that is already gone.
+            with (
+                patch("media.process.subprocess.run") as taskkill,
+                patch.object(process, "CLEANUP_TIMEOUT", 0.2),
+                self.assertLogs("caim.process", "WARNING"),
+                self.assertRaises(TimeoutError),
+            ):
+                await task
+            taskkill.assert_not_called()
+        else:
+            with self.assertNoLogs("caim.process"), self.assertRaises(TimeoutError):
+                await task
             self.assertTrue(await self.ended(helper))
+
+    async def test_waits_for_the_pipes_of_a_helper_that_ends_late(self):
+        # killpg returns before the helper is gone. The helper ending 0.1 s later stands in
+        # for that, so that Windows runs this too.
+        procs = self.record_processes()
+        task = asyncio.create_task(process.run_process(self.downloader(then="exit"), 60))
+        downloader, helper = await self.started()
+        self.assertTrue(await self.ended(downloader))
+        end = next(writer for reader, writer in self.connections if reader is helper).write_eof
+
+        def kill_tree(proc):
+            self.loop.call_soon_threadsafe(self.loop.call_later, 0.1, end)
+
+        self.skipped += 60
+        with patch.object(process, "_kill_tree", kill_tree), self.assertNoLogs("caim.process"):
+            with self.assertRaises(TimeoutError):
+                await task
+        self.assert_pipes_closed(procs[0])
+        await self.assert_stopped((downloader, helper))
+
+    async def test_cancelling_while_waiting_for_pipes(self):
+        task = asyncio.create_task(process.run_process(self.downloader(then="exit"), 60))
+        downloader, _ = await self.started()
+        self.assertTrue(await self.ended(downloader))
+        self.skipped += 60
+        with patch.object(process, "_kill_tree"):  # the helper keeps the pipes open
+            await asyncio.wait({task}, timeout=0.2)
+            self.assertFalse(task.done(), "did not wait for the pipes")
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=2)
+        self.assertTrue(done and task.cancelled())
+
+    async def test_unread_output_does_not_keep_the_pipes_open(self):
+        # asyncio stops reading once enough output is waiting that nobody collects.
+        code = "import sys\nwhile True: sys.stdout.write('x' * 4096)"
+        procs = self.record_processes()
+        kill_tree, full = process._kill_tree, threading.Event()
+
+        def kill_when_full(proc):
+            full.wait(5)
+            kill_tree(proc)
+
+        with patch.object(process, "_kill_tree", kill_when_full):
+            task = asyncio.create_task(process.run_process([sys.executable, "-c", code], 60))
+            while not procs:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.3)
+            task.cancel()
+            self.loop.call_later(0.3, full.set)
+            with self.assertNoLogs("caim.process"), self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assert_pipes_closed(procs[0])
 
     async def test_helper_that_cannot_be_stopped_does_not_block_the_caller(self):
         broken = (
@@ -321,37 +415,29 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_stop_signals_shut_the_bot_down_with_its_downloads(self):
-        for name, how in (
-            ("SIGINT", "terminal"),
-            ("SIGTERM", "terminal"),
-            ("SIGTERM", "background"),
-            ("SIGHUP", "terminal"),
+        for names, how in (
+            ("INT+INT", "terminal"),
+            ("TERM+HUP+TERM", "terminal"),
+            ("HUP+TERM+HUP", "terminal"),
+            ("TERM+HUP", "background"),
         ):
-            if not hasattr(signal, name):
-                continue  # no SIGHUP on Windows
-            with self.subTest(name, how=how):
-                go = self.folder / (name + how)
-                signum = str(int(getattr(signal, name)))
-                bot = await self.run_bot(BOT, signum, str(go), how, *self.downloader())
+            with self.subTest(names, how=how):
+                go = self.folder / (names + how)
+                bot = await self.run_bot(BOT, names, str(go), how, *self.downloader())
                 links = await self.started()
                 go.touch()
                 out, err = await asyncio.wait_for(bot.communicate(), 20)
                 self.assertEqual(bot.returncode, 0, err.decode())
-                if name != "SIGINT":  # a second Ctrl+C is meant to skip the rest
+                if names != "INT+INT":  # a second Ctrl+C is meant to skip the rest
                     self.assertEqual(out.strip(), b"closed")
                 await self.assert_stopped(links)
 
-    async def test_ignored_stop_signal_stays_ignored(self):
-        # nohup ignores SIGHUP this way; SIGTERM stands in for it on Windows.
-        code = (
-            "import signal, dotenv, media.state; "
-            "dotenv.load_dotenv = media.state.setup_logging = lambda: None; "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "import bot; bot.handle_stop_signals(); signal.raise_signal(signal.SIGTERM); "
-            "print('running')"
+    async def test_ignored_and_custom_signals_are_kept(self):
+        out, err = await (await self.run_bot(SIGNALS)).communicate()
+        self.assertEqual(
+            out.decode().splitlines(), ["ignored", "stopped", "custom", "still stopping"],
+            err.decode(),
         )
-        out, err = await (await self.run_bot(code)).communicate()
-        self.assertEqual(out.strip(), b"running", err.decode())
 
     async def test_posix_calls_simulated(self):
         # Only checks which calls are made. On Linux and macOS the tests above use them.

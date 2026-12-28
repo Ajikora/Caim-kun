@@ -43,8 +43,12 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
     try:
         if proc.returncode is None:
             proc.kill()  # in case the tree could not be stopped
-        # Also waits for the pipes, which a helper that is still running keeps open.
-        await asyncio.wait_for(proc.wait(), CLEANUP_TIMEOUT)
+        # wait() alone can return while a helper still has the pipes open, and unread output
+        # keeps them open too. A pipe error was raised before and is not raised again here.
+        await asyncio.wait_for(
+            asyncio.gather(proc.communicate(), proc.wait(), return_exceptions=True),
+            CLEANUP_TIMEOUT,
+        )
     except ProcessLookupError:
         pass
     except OSError:  # includes TimeoutError
