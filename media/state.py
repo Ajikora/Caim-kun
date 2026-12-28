@@ -111,11 +111,7 @@ def load_maintenance_state() -> dict:
 
 def save_maintenance_state(enabled: bool, reason: str = "") -> None:
     """Persists maintenance mode state to config/maintenance.json."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    MAINTENANCE_FILE.write_text(
-        json.dumps({"enabled": enabled, "reason": reason}, indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_json(MAINTENANCE_FILE, {"enabled": enabled, "reason": reason})
 
 
 def load_ignored_channels() -> set[int]:
@@ -134,11 +130,7 @@ def load_ignored_channels() -> set[int]:
 
 def save_ignored_channels(channel_ids: set[int]) -> None:
     """Persists ignored channel IDs to config/ignored_channels.json."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    IGNORED_CHANNELS_FILE.write_text(
-        json.dumps(sorted(channel_ids), indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_json(IGNORED_CHANNELS_FILE, sorted(channel_ids))
 
 
 def _atomic_write_json(path: Path, payload: dict | list) -> None:
