@@ -18,7 +18,12 @@ class PersonalBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            # Captions and display names are not ours, so nothing in them may ping anyone.
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         self.start_time = time.monotonic()
         self.http_session: aiohttp.ClientSession | None = None
 
