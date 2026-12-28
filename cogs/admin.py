@@ -950,7 +950,9 @@ class AdminCog(commands.Cog):
         embed.add_field(name="Uptime", value=uptime, inline=True)
         embed.add_field(name="Loaded Cogs", value=cogs, inline=False)
 
-        if await self.bot.is_owner(ctx.author):
+        # !status replies are public anywhere but in a DM.
+        private = ctx.interaction or isinstance(ctx.channel, discord.DMChannel)
+        if private and await self.bot.is_owner(ctx.author):
             cookie_domains = list_cookie_domains(COOKIES_FILE)
             cookie_state = (
                 ", ".join(f"`{d}`" for d in sorted(cookie_domains))
@@ -959,7 +961,11 @@ class AdminCog(commands.Cog):
             )
             embed.add_field(name="Cookie Domains", value=cookie_state, inline=False)
 
-        await ctx.reply(embed=embed, mention_author=False, ephemeral=True)
+        if ctx.interaction:
+            # ctx.reply would post to the channel if the interaction counts as expired.
+            await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+        await ctx.reply(embed=embed, mention_author=False)
 
     @commands.hybrid_command(
         name="logs",
