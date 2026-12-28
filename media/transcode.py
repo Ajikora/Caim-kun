@@ -20,8 +20,13 @@ GALLERY_TARGET_FILE_BYTES = int(1.5 * 1024 * 1024)
 DEFAULT_DM_UPLOAD_LIMIT = 19.8 * 1024 * 1024
 
 
-def _reserve_output(preferred: Path) -> Path:
-    candidate = preferred
+def _claim_output(path: Path) -> Path:
+    """Creates an empty file to write a result to: path, or a numbered name if that is taken.
+
+    Another gallery file or a conversion running at the same time may use the name already.
+    Creating the file settles that by the disk's own rules, so on Windows case is ignored.
+    """
+    candidate = path
     number = 1
     while True:
         try:
@@ -29,14 +34,7 @@ def _reserve_output(preferred: Path) -> Path:
             return candidate
         except FileExistsError:
             number += 1
-            candidate = preferred.with_name(f"{preferred.stem}_{number}{preferred.suffix}")
-
-
-def _discard_failed_encode(path: Path) -> None:
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Could not remove failed encode %s", path, exc_info=True)
+            candidate = path.with_name(f"{path.stem}_{number}{path.suffix}")
 
 
 def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
@@ -54,15 +52,14 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
             if use_jpeg:
                 if img.mode != "RGB":
                     img = img.convert("RGB")
-                preferred = path.with_name(f"{path.stem}_opt.jpg")
+                out_path = _claim_output(path.with_name(f"{path.stem}_opt.jpg"))
                 scale = min(1.0, 65500 / max_dim)
             else:
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-                preferred = path.with_name(f"{path.stem}_opt.webp")
+                out_path = _claim_output(path.with_name(f"{path.stem}_opt.webp"))
                 scale = 1.0
 
-            out_path = _reserve_output(preferred)
             quality = 88
             while True:
                 resized = (
@@ -88,7 +85,7 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
     except (OSError, Image.DecompressionBombError, ValueError) as e:
         logger.warning(f"[Media] Image optimization failed for {path.name}: {e}")
         if out_path is not None:
-            _discard_failed_encode(out_path)
+            out_path.unlink(missing_ok=True)
         return path
 
 
@@ -229,17 +226,13 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
             pass2_cmd += ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2"]
         else:
             pass2_cmd += ["-an"]
-        out_path = _reserve_output(src_path.with_name(f"{src_path.stem}_compressed.mp4"))
+        out_path = _claim_output(src_path.with_name(f"{src_path.stem}_compressed.mp4"))
         pass2_cmd += ["-movflags", "+faststart", str(out_path)]
 
-        try:
-            rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
-        except BaseException:
-            _discard_failed_encode(out_path)
-            raise
+        rc2, err2 = await _run_proc(pass2_cmd, timeout=120.0)
         if rc2 != 0:
             logger.info(f"[Media] ffmpeg pass 2 failed: {err2.strip()}")
-            _discard_failed_encode(out_path)
+            out_path.unlink(missing_ok=True)
             return None
 
     if out_path.exists() and 0 < out_path.stat().st_size <= max_bytes:
@@ -250,5 +243,5 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
         )
         return out_path
 
-    _discard_failed_encode(out_path)
+    out_path.unlink(missing_ok=True)
     return None
