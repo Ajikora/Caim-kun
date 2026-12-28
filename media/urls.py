@@ -112,6 +112,9 @@ PIXIV_JUMP_REGEX = re.compile(
 TWITTER_STATUS_REGEX = re.compile(
     r"https?://(?:www\.)?(?:twitter|x)\.com/[^/]+/status/(\d+)"
 )
+TWITTER_HANDLE_STATUS_REGEX = re.compile(
+    r"https?://(?:www\.)?(?:twitter|x)\.com/([^/]+)/status/(\d+)"
+)
 EXHENTAI_GALLERY_REGEX = re.compile(
     r"https?://(?:www\.)?(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-fA-F]+)",
     re.IGNORECASE,
@@ -297,6 +300,124 @@ HOST_ALLOWED_PARAMS = {
     "xiaohongshu.com": {"xsec_token", "xsec_source"},
     "rednote.com": {"xsec_token", "xsec_source"},
 }
+
+SUPPORTED_PLATFORMS: tuple[tuple[str, str], ...] = (
+    ("twitter", "Twitter / X"),
+    ("instagram", "Instagram"),
+    ("tiktok", "TikTok"),
+    ("pixiv", "Pixiv"),
+    ("bilibili", "Bilibili"),
+    ("xiaohongshu", "Xiaohongshu / RedNote"),
+    ("bluesky", "Bluesky"),
+    ("reddit", "Reddit"),
+    ("threads", "Threads"),
+    ("doujinshi", "Doujinshi Cards"),
+    ("boorus", "Boorus & Art Sites"),
+    ("other", "Other Supported Sites"),
+)
+PLATFORM_LABELS: dict[str, str] = dict(SUPPORTED_PLATFORMS)
+
+PLATFORM_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("twitter", ("x.com", "twitter.com")),
+    ("instagram", ("instagram.com", "instagr.am")),
+    ("tiktok", ("tiktok.com",)),
+    ("pixiv", ("pixiv.net", "pximg.net")),
+    ("bilibili", ("bilibili.com", "b23.tv")),
+    ("xiaohongshu", ("xiaohongshu.com", "xhslink.com", "rednote.com")),
+    ("bluesky", ("bsky.app",)),
+    ("reddit", ("reddit.com", "redd.it", "i.redd.it")),
+    ("threads", ("threads.net", "threads.com")),
+    (
+        "doujinshi",
+        (
+            "e-hentai.org",
+            "exhentai.org",
+            "nhentai.net",
+            "hitomi.la",
+            "myreadingmanga.info",
+            "hentainexus.com",
+        ),
+    ),
+    (
+        "boorus",
+        (
+            "danbooru.donmai.us",
+            "gelbooru.com",
+            "safebooru.org",
+            "yande.re",
+            "konachan.com",
+            "konachan.net",
+            "sankakucomplex.com",
+            "nozomi.la",
+            "rule34.xxx",
+            "e621.net",
+            "e926.net",
+            "booru.allthefallen.moe",
+            "skeb.jp",
+            "poipiku.com",
+            "furaffinity.net",
+            "deviantart.com",
+            "artstation.com",
+            "newgrounds.com",
+            "kemono.su",
+            "kemono.party",
+            "coomer.su",
+            "lofter.com",
+            "tumblr.com",
+            "weibo.com",
+            "pinterest.com",
+            "imgur.com",
+        ),
+    ),
+)
+
+
+def classify_platform(normalized_url: str) -> str:
+    """Maps a normalized URL (or embed-fixer URL) to its canonical platform toggle key."""
+    for platform, domains in PLATFORM_DOMAINS:
+        if host_matches(normalized_url, domains):
+            return platform
+    canon = normalize_url(normalized_url)
+    if canon != normalized_url:
+        for platform, domains in PLATFORM_DOMAINS:
+            if host_matches(canon, domains):
+                return platform
+    return "other"
+
+
+def extract_url_matches(content: str) -> list[tuple[str, bool]]:
+    """Extracts non-skipped (clean_url, is_spoiler) pairs, honoring <url>, !url, and ||!url|| skips."""
+    if not content:
+        return []
+
+    results: list[tuple[str, bool]] = []
+    for match in URL_REGEX.finditer(content):
+        left_bracket, raw_url, right_bracket = match.groups()
+        if left_bracket == "<" and right_bracket == ">":
+            continue
+
+        start = match.start()
+        if (
+            left_bracket == ""
+            and start > 0
+            and content[start - 1] == "!"
+            and (
+                start == 1
+                or content[start - 2].isspace()
+                or content[start - 2] in "|([{\"'<"
+            )
+        ):
+            continue
+
+        clean_url = clean_extracted_url(raw_url)
+        if not clean_url:
+            continue
+
+        before = content[:start]
+        after = content[start + len(left_bracket) + len(clean_url) :]
+        is_spoiler = before.count("||") % 2 == 1 and "||" in after
+        results.append((clean_url, is_spoiler))
+    return results
 
 
 def clean_extracted_url(raw_url: str) -> str:
