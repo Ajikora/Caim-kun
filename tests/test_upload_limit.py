@@ -479,6 +479,7 @@ class TestEncodedVideoSize(unittest.IsolatedAsyncioTestCase):
         """Runs the real compression with a fake ffmpeg that writes encoded_size bytes."""
         probe = {"format": {"duration": "2"}, "streams": [{"codec_type": "video"}]}
         ffprobe = SimpleNamespace(
+            returncode=0,
             communicate=AsyncMock(return_value=(json.dumps(probe).encode(), b""))
         )
 
