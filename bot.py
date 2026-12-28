@@ -35,6 +35,15 @@ class PersonalBot(commands.Bot):
         if self.user is not None:
             logger.info(f"Logged in as {self.user} (ID: {self.user.id})")
 
+    async def on_command_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ):
+        if isinstance(error, commands.CommandNotFound) and (
+            ctx.invoked_with or ""
+        ).lower().startswith(("http://", "https://")):
+            return
+        await super().on_command_error(ctx, error)
+
     async def close(self):
         if self.http_session is not None and not self.http_session.closed:
             await self.http_session.close()

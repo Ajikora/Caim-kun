@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -13,6 +14,8 @@ from media.captions import clean_caption_text
 from media.state import DEFAULT_USER_AGENT, load_cookies_for_host
 from media.urls import (
     BILIBILI_DYNAMIC_REGEX,
+    PLAIN_URL_REGEX,
+    TWITTER_HANDLE_STATUS_REGEX,
     TWITTER_STATUS_REGEX,
     validate_public_url,
 )
@@ -93,23 +96,88 @@ async def check_public_ehentai_mirror(
         return None
 
 
-async def fetch_twitter_details(
-    url: str, session: aiohttp.ClientSession
-) -> tuple[
-    str | None,
-    str | None,
-    str | None,
-    str | None,
-    list[tuple[list[str], dict]],
-    bool,
-]:
-    """Fetches author, tweet text, quoted/replied tweet, media URLs, and ok flag from api.fxtwitter.com."""
-    match = TWITTER_STATUS_REGEX.search(url)
-    if not match:
-        return None, None, None, None, [], False
+@dataclass
+class TwitterPostDetails:
+    """Metadata, optional FxTwitter/Grok translation, and media entries for a Twitter/X post."""
 
-    tweet_id = match.group(1)
-    api_url = f"https://api.fxtwitter.com/status/{tweet_id}"
+    author: str | None = None
+    body: str | None = None
+    translation: str | None = None
+    lang: str | None = None
+    ref_author: str | None = None
+    ref_body: str | None = None
+    ref_translation: str | None = None
+    ref_lang: str | None = None
+    media_entries: list[tuple[list[str], dict]] = field(default_factory=list)
+    ok: bool = False
+
+
+def _normalize_translation_text(raw: str) -> str:
+    cleaned = clean_caption_text(raw)
+    cleaned = PLAIN_URL_REGEX.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def extract_fxtwitter_translation(
+    tweet_obj: dict | None,
+    body_text: str | None,
+    target_lang: str = "en",
+) -> str | None:
+    """Extracts and cleans an FxTwitter translation payload when it differs from the source text."""
+    if not target_lang or not isinstance(tweet_obj, dict):
+        return None
+
+    tl = tweet_obj.get("translation")
+    if not isinstance(tl, dict) or not isinstance(tl.get("text"), str):
+        return None
+
+    source_lang = str(tl.get("source_lang") or tweet_obj.get("lang") or "").strip().lower()
+    if source_lang and source_lang.startswith(target_lang.strip().lower()):
+        return None
+
+    cleaned = _normalize_translation_text(tl["text"])
+    word_chars = re.sub(r"[\W_0-9]+", "", cleaned)
+    if len(word_chars) < 2:
+        return None
+
+    if body_text:
+        orig_clean = _normalize_translation_text(body_text)
+        if cleaned.lower() == orig_clean.lower():
+            return None
+
+    return cleaned
+
+
+async def fetch_twitter_post(
+    url: str,
+    session: aiohttp.ClientSession,
+    target_lang: str = "en",
+) -> TwitterPostDetails:
+    """Fetches tweet metadata, optional FxTwitter/Grok translation, quote/reply context, and media."""
+    handle_match = TWITTER_HANDLE_STATUS_REGEX.search(url)
+    if handle_match:
+        screen_name, tweet_id = handle_match.group(1), handle_match.group(2)
+    else:
+        status_match = TWITTER_STATUS_REGEX.search(url)
+        if not status_match:
+            return TwitterPostDetails(ok=False)
+        screen_name, tweet_id = None, status_match.group(1)
+
+    lang_suffix = target_lang.strip("/") if target_lang else ""
+    fallback_url = f"https://api.fxtwitter.com/status/{tweet_id}"
+    if lang_suffix:
+        if screen_name and screen_name.lower() != "i":
+            primary_url = (
+                f"https://api.fxtwitter.com/{screen_name}/status/{tweet_id}/{lang_suffix}"
+            )
+        else:
+            primary_url = f"https://api.fxtwitter.com/status/{tweet_id}/{lang_suffix}"
+    else:
+        primary_url = fallback_url
+
     headers = {
         "User-Agent": "CaimDiscordBot/1.0 (+https://discord.com)",
         "Accept": "application/json",
@@ -128,7 +196,7 @@ async def fetch_twitter_details(
                         f"[Media] fxtwitter HTTP {resp.status} for {target_url} "
                         f"(attempt {attempt + 1})"
                     )
-                    if resp.status in (404, 401):
+                    if resp.status in (400, 401, 404):
                         return None
             except Exception as e:
                 logger.info(
@@ -139,26 +207,45 @@ async def fetch_twitter_details(
                 await asyncio.sleep(0.8)
         return None
 
+    async def fetch_tweet_data(target_url: str, alt_url: str | None = None) -> dict | None:
+        data = await fetch_json(target_url)
+        if isinstance(data, dict) and isinstance(data.get("tweet"), dict) and data["tweet"]:
+            return data
+        if alt_url and alt_url != target_url:
+            data = await fetch_json(alt_url)
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("tweet"), dict)
+                and data["tweet"]
+            ):
+                return data
+        return None
+
     try:
-        data = await fetch_json(api_url)
-        if not isinstance(data, dict):
-            return None, None, None, None, [], False
+        data = await fetch_tweet_data(primary_url, fallback_url)
+        if data is None:
+            return TwitterPostDetails(ok=False)
 
-        tweet = data.get("tweet")
-        if not isinstance(tweet, dict) or not tweet:
-            return None, None, None, None, [], False
-
+        tweet = data["tweet"]
         author_obj = tweet.get("author") or {}
         name = author_obj.get("name")
-        screen_name = author_obj.get("screen_name")
-        if name and screen_name and name.lower() != screen_name.lower():
-            author = f"{name} (@{screen_name})"
+        author_handle = author_obj.get("screen_name")
+        if name and author_handle and name.lower() != author_handle.lower():
+            author = f"{name} (@{author_handle})"
         else:
-            author = name or screen_name
+            author = name or author_handle
 
         body = clean_caption_text(tweet.get("text") or "") or None
+        lang = str(tweet.get("lang") or "").strip().lower() or None
+        translation = (
+            extract_fxtwitter_translation(tweet, body, target_lang=lang_suffix)
+            if lang_suffix
+            else None
+        )
         ref_author = None
         ref_body = None
+        ref_lang = None
+        ref_translation = None
         media_entries = extract_fxtwitter_media(tweet)
 
         quote = tweet.get("quote")
@@ -166,31 +253,76 @@ async def fetch_twitter_details(
             q_author = quote.get("author") or {}
             ref_author = q_author.get("screen_name") or q_author.get("name")
             ref_body = clean_caption_text(quote.get("text") or "") or None
+            ref_lang = str(quote.get("lang") or "").strip().lower() or None
+            if lang_suffix:
+                ref_translation = extract_fxtwitter_translation(
+                    quote, ref_body, target_lang=lang_suffix
+                )
             if not media_entries:
                 media_entries = extract_fxtwitter_media(quote)
         elif tweet.get("replying_to_status"):
             parent_id = str(tweet["replying_to_status"])
-            p_data = await fetch_json(
-                f"https://api.fxtwitter.com/status/{parent_id}"
+            p_fallback = f"https://api.fxtwitter.com/status/{parent_id}"
+            p_primary = (
+                f"https://api.fxtwitter.com/status/{parent_id}/{lang_suffix}"
+                if lang_suffix
+                else p_fallback
             )
-            if isinstance(p_data, dict):
-                parent = p_data.get("tweet") or {}
+            p_data = await fetch_tweet_data(p_primary, p_fallback)
+            if p_data is not None:
+                parent = p_data["tweet"]
                 p_author = parent.get("author") or {}
                 ref_author = (
                     p_author.get("screen_name")
                     or p_author.get("name")
                     or tweet.get("replying_to")
                 )
-                ref_body = (
-                    clean_caption_text(parent.get("text") or "") or None
-                )
+                ref_body = clean_caption_text(parent.get("text") or "") or None
+                ref_lang = str(parent.get("lang") or "").strip().lower() or None
+                if lang_suffix:
+                    ref_translation = extract_fxtwitter_translation(
+                        parent, ref_body, target_lang=lang_suffix
+                    )
                 if not media_entries:
                     media_entries = extract_fxtwitter_media(parent)
 
-        return author, body, ref_author, ref_body, media_entries, True
+        return TwitterPostDetails(
+            author=author,
+            body=body,
+            translation=translation,
+            lang=lang,
+            ref_author=ref_author,
+            ref_body=ref_body,
+            ref_translation=ref_translation,
+            ref_lang=ref_lang,
+            media_entries=media_entries,
+            ok=True,
+        )
     except Exception as e:
-        logger.info(f"[Media] fetch_twitter_details failed: {type(e).__name__}: {e}")
-        return None, None, None, None, [], False
+        logger.info(f"[Media] fetch_twitter_post failed: {type(e).__name__}: {e}")
+        return TwitterPostDetails(ok=False)
+
+
+async def fetch_twitter_details(
+    url: str, session: aiohttp.ClientSession
+) -> tuple[
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    list[tuple[list[str], dict]],
+    bool,
+]:
+    """Fetches author, tweet text, quoted/replied tweet, media URLs, and ok flag from api.fxtwitter.com."""
+    post = await fetch_twitter_post(url, session, target_lang="")
+    return (
+        post.author,
+        post.body,
+        post.ref_author,
+        post.ref_body,
+        post.media_entries,
+        post.ok,
+    )
 
 
 async def fetch_rednote_fallback(
