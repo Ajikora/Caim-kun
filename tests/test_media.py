@@ -16,6 +16,7 @@ from cogs.media import MediaCog
 from cogs.song import parse_shazam_result
 from media.captions import (
     clean_caption_text,
+    expand_short_urls,
     format_author_link,
     format_post_header,
     looks_english,
@@ -24,8 +25,16 @@ from media.captions import (
 )
 from media.dialogue import CAIM_DIALOGUE, DIALOGUE_POOLS, SONG_DIALOGUE
 from media.extractors import (
+    fetch_og_image_from_url,
     fetch_twitter_details,
     fetch_twitter_post,
+)
+from media.network import (
+    LocalSSRFProxy,
+    SSRFBlockedError,
+    SafePublicTCPConnector,
+    YTDLP_SAFE_ARGS,
+    safe_request,
 )
 from media.state import (
     get_guild_autoembed_policy,
@@ -55,6 +64,7 @@ from media.urls import (
     clean_doujin_search_query,
     clean_extracted_url,
     extract_url_matches,
+    is_public_ip,
     is_safe_public_url,
     natural_sort_key,
     normalize_url,
@@ -1049,6 +1059,7 @@ class TestMediaCogAndBotIntegration(unittest.IsolatedAsyncioTestCase):
         msg.reply = AsyncMock(return_value=ack_msg)
 
         with (
+            patch("cogs.media.validate_public_url", AsyncMock(return_value=True)),
             patch(
                 "cogs.media.fetch_twitter_post",
                 AsyncMock(side_effect=RuntimeError("boom")),
@@ -1132,6 +1143,7 @@ class TestMediaCogAndBotIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
             with (
+                patch("cogs.media.validate_public_url", AsyncMock(return_value=True)),
                 patch("cogs.media.fetch_twitter_post", AsyncMock(return_value=post)),
                 patch.object(
                     self.cog,
@@ -1411,6 +1423,282 @@ class TestMediaCogAndBotIntegration(unittest.IsolatedAsyncioTestCase):
         )
         await self.cog.on_message(explicit_ping)
         explicit_ping.reply.assert_awaited_once()
+
+
+class _FakeByteStream:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    async def iter_chunked(self, size: int):
+        yield self._payload
+
+
+class _FakeRedirectResponse:
+    def __init__(
+        self,
+        status: int = 200,
+        *,
+        url: str = "",
+        headers: dict | None = None,
+        body: bytes = b"",
+    ):
+        self.status = status
+        self.url = url
+        self.headers = headers or {}
+        self.content = _FakeByteStream(body)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestSSRFProtection(unittest.IsolatedAsyncioTestCase):
+    def test_is_public_ip_and_is_safe_public_url_edge_cases(self):
+        blocked_ips = (
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+        )
+        for ip in blocked_ips:
+            with self.subTest(blocked_ip=ip):
+                self.assertFalse(is_public_ip(ip))
+
+        allowed_ips = ("1.1.1.1", "2606:4700:4700::1111")
+        for ip in allowed_ips:
+            with self.subTest(allowed_ip=ip):
+                self.assertTrue(is_public_ip(ip))
+
+        blocked_urls = (
+            "http://127.0.0.1/secret",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[::ffff:192.168.1.1]/cam.jpg",
+            "http://100.64.0.1/internal",
+            "http://router.home.arpa/",
+            "http://nas.lan/",
+            "https://x.com@127.0.0.1/",
+        )
+        for bad_url in blocked_urls:
+            with self.subTest(blocked_url=bad_url):
+                self.assertFalse(is_safe_public_url(bad_url))
+
+        self.assertTrue(is_safe_public_url("https://x.com/user/status/1"))
+
+    async def test_safe_request_blocks_redirect_to_localhost_before_dialing(self):
+        calls: list[str] = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            self.assertFalse(kwargs.get("allow_redirects"))
+            return _FakeRedirectResponse(
+                302,
+                url=url,
+                headers={"Location": "http://127.0.0.1:8080/secret"},
+            )
+
+        session = MagicMock()
+        session.get = MagicMock(side_effect=fake_get)
+
+        async def fake_validate(url: str) -> bool:
+            return url.startswith("https://public.example/")
+
+        with patch("media.network.validate_public_url", side_effect=fake_validate):
+            with self.assertRaises(SSRFBlockedError):
+                async with safe_request(session, "GET", "https://public.example/go"):
+                    pass
+
+        self.assertEqual(calls, ["https://public.example/go"])
+
+    async def test_safe_request_follows_public_redirect_and_strips_cross_host_auth(self):
+        seen: list[dict] = []
+
+        def fake_get(url, **kwargs):
+            seen.append({"url": url, "headers": kwargs.get("headers"), "cookies": kwargs.get("cookies")})
+            if url == "https://a.example/start":
+                return _FakeRedirectResponse(
+                    302,
+                    url=url,
+                    headers={"Location": "https://b.example/final"},
+                )
+            return _FakeRedirectResponse(200, url=url, body=b"ok")
+
+        session = MagicMock()
+        session.get = MagicMock(side_effect=fake_get)
+
+        with patch("media.network.validate_public_url", AsyncMock(return_value=True)):
+            async with safe_request(
+                session,
+                "GET",
+                "https://a.example/start",
+                headers={"Authorization": "Bearer secret", "Cookie": "sid=1", "Accept": "*/*"},
+                cookies={"sid": "1"},
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.url, "https://b.example/final")
+
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0]["cookies"], {"sid": "1"})
+        self.assertIn("Authorization", seen[0]["headers"])
+        self.assertIsNone(seen[1]["cookies"])
+        self.assertEqual(seen[1]["headers"], {"Accept": "*/*"})
+
+    async def test_safe_public_connector_blocks_literals_and_private_dns(self):
+        connector = SafePublicTCPConnector()
+        try:
+            for literal in ("127.0.0.1", "::ffff:127.0.0.1"):
+                with self.subTest(literal=literal):
+                    with self.assertRaises(SSRFBlockedError):
+                        await connector._resolve_host(literal, 80)
+
+            private_dns = [{"hostname": "rebind.example", "host": "192.168.1.50", "port": 80, "family": 2, "proto": 6, "flags": 0}]
+            with patch.object(connector._resolver, "resolve", AsyncMock(return_value=private_dns)):
+                with self.assertRaises(SSRFBlockedError):
+                    await connector._resolve_host("rebind.example", 80)
+        finally:
+            await connector.close()
+
+    async def test_expand_short_urls_blocks_lan_redirect(self):
+        calls: list[str] = []
+
+        def fake_head(url, **kwargs):
+            calls.append(url)
+            return _FakeRedirectResponse(
+                302,
+                url=url,
+                headers={"Location": "http://192.168.1.1/admin"},
+            )
+
+        session = MagicMock()
+        session.head = MagicMock(side_effect=fake_head)
+
+        async def fake_validate(url: str) -> bool:
+            return url.startswith("https://bit.ly/")
+
+        text = "check https://bit.ly/abc123"
+        with patch("media.network.validate_public_url", side_effect=fake_validate):
+            result = await expand_short_urls(text, session)
+
+        self.assertEqual(result, text)
+        self.assertEqual(calls, ["https://bit.ly/abc123"])
+
+    async def test_fetch_og_image_blocks_redirect_and_private_meta_image(self):
+        def redirect_get(url, **kwargs):
+            return _FakeRedirectResponse(
+                302,
+                url=url,
+                headers={"Location": "http://127.0.0.1/cam.jpg"},
+            )
+
+        async def only_public_example(url: str) -> bool:
+            return url.startswith("https://public.example/")
+
+        session = MagicMock()
+        session.get = MagicMock(side_effect=redirect_get)
+        with (
+            patch("media.extractors.validate_public_url", side_effect=only_public_example),
+            patch("media.network.validate_public_url", side_effect=only_public_example),
+        ):
+            self.assertIsNone(
+                await fetch_og_image_from_url("https://public.example/page", session)
+            )
+        self.assertEqual(session.get.call_count, 1)
+
+        html_body = b'<meta property="og:image" content="http://127.0.0.1/cam.jpg">'
+        session.get = MagicMock(
+            return_value=_FakeRedirectResponse(
+                200,
+                url="https://public.example/page",
+                headers={"Content-Type": "text/html"},
+                body=html_body,
+            )
+        )
+        with (
+            patch("media.extractors.validate_public_url", side_effect=only_public_example),
+            patch("media.network.validate_public_url", side_effect=only_public_example),
+        ):
+            self.assertIsNone(
+                await fetch_og_image_from_url("https://public.example/page", session)
+            )
+
+    def test_is_supported_normalized_url_blocks_directlink_and_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bot = MagicMock(spec=commands.Bot)
+            bot.user = SimpleNamespace(id=999999, name="Caim-kun")
+            bot.tree = MagicMock()
+            bot.wait_until_ready = lambda: asyncio.Event().wait()
+
+            with (
+                patch("cogs.media.load_ignored_channels", return_value=set()),
+                patch("cogs.media.load_user_prefs", return_value={}),
+                patch("cogs.media.load_guild_settings", return_value={}),
+                patch("cogs.media.load_json_file", return_value={}),
+                patch("cogs.media.GDL_CONFIG_FILE", tmp_path / "gdl.json"),
+                patch.object(MediaCog, "sync_fixers_task", MagicMock()),
+            ):
+                cog = MediaCog(bot)
+
+            self.assertFalse(cog._is_supported_normalized_url("https://evil.example/cam.jpg"))
+            self.assertFalse(cog._is_supported_normalized_url("http://192.168.1.50/cam.jpg"))
+            self.assertTrue(cog._is_supported_normalized_url("https://x.com/a/status/1"))
+            self.assertTrue(cog._is_supported_normalized_url("https://www.pixiv.net/artworks/123"))
+
+    async def test_local_ssrf_proxy_blocks_private_connect_and_http(self):
+        proxy = LocalSSRFProxy(port=0)
+        await proxy.start()
+        try:
+            self.assertIsNotNone(proxy.port)
+            for req in (
+                b"CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n",
+                b"GET http://192.168.1.1/admin HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n",
+            ):
+                with self.subTest(req=req.splitlines()[0]):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+                    writer.write(req)
+                    await writer.drain()
+                    status_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                    writer.close()
+                    await writer.wait_closed()
+                    self.assertIn(b"403 Forbidden", status_line)
+        finally:
+            await proxy.close()
+
+    def test_ytdlp_safe_args_and_gdl_base_cmd(self):
+        import yt_dlp
+
+        opts = yt_dlp.parse_options(list(YTDLP_SAFE_ARGS))
+        self.assertEqual(opts.ydl_opts.get("allowed_extractors"), ["default", "-generic"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bot = MagicMock(spec=commands.Bot)
+            bot.user = SimpleNamespace(id=999999, name="Caim-kun")
+            bot.tree = MagicMock()
+            bot.wait_until_ready = lambda: asyncio.Event().wait()
+
+            with (
+                patch("cogs.media.load_ignored_channels", return_value=set()),
+                patch("cogs.media.load_user_prefs", return_value={}),
+                patch("cogs.media.load_guild_settings", return_value={}),
+                patch("cogs.media.load_json_file", return_value={}),
+                patch("cogs.media.GDL_CONFIG_FILE", tmp_path / "gdl.json"),
+                patch.object(MediaCog, "sync_fixers_task", MagicMock()),
+            ):
+                cog = MediaCog(bot)
+
+            cmd = cog._gdl_base_cmd("http://127.0.0.1:9999")
+            self.assertIn("--blacklist", cmd)
+            self.assertEqual(cmd[cmd.index("--blacklist") + 1], "directlink")
+            self.assertIn("--proxy", cmd)
+            self.assertEqual(cmd[cmd.index("--proxy") + 1], "http://127.0.0.1:9999")
 
 
 if __name__ == "__main__":

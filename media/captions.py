@@ -10,6 +10,7 @@ from pathlib import Path
 
 import aiohttp
 
+from media.network import SSRFBlockedError, safe_request
 from media.urls import (
     HTML_LINK_REGEX,
     PIXIV_JUMP_REGEX,
@@ -132,8 +133,8 @@ async def expand_short_urls(text: str, session: aiohttp.ClientSession) -> str:
     timeout = aiohttp.ClientTimeout(total=6)
     for short_url in short_links:
         try:
-            async with session.head(
-                short_url, allow_redirects=True, timeout=timeout
+            async with safe_request(
+                session, "HEAD", short_url, timeout=timeout
             ) as resp:
                 final_url = str(resp.url)
                 if re.search(
@@ -143,6 +144,9 @@ async def expand_short_urls(text: str, session: aiohttp.ClientSession) -> str:
                     text = text.replace(short_url, "").strip()
                 else:
                     text = text.replace(short_url, final_url)
+        except SSRFBlockedError as e:
+            logger.warning(f"[Media] Blocked short-URL redirect for {short_url}: {e}")
+            continue
         except Exception:
             continue
 

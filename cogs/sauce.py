@@ -12,6 +12,7 @@ from discord.ext import commands
 
 from media.dialogue import get_sauce_line
 from media.extractors import fetch_og_image_from_url, fetch_twitter_details
+from media.network import SSRFBlockedError, create_safe_http_session, safe_request
 from media.state import DEFAULT_USER_AGENT
 from media.urls import (
     IMAGE_EXTS,
@@ -101,9 +102,7 @@ class SauceCog(commands.Cog):
         if session is not None and not session.closed:
             return session
         if self._own_session is None or self._own_session.closed:
-            self._own_session = aiohttp.ClientSession(
-                headers={"User-Agent": DEFAULT_USER_AGENT}
-            )
+            self._own_session = create_safe_http_session()
         return self._own_session
 
     async def cog_unload(self):
@@ -129,7 +128,9 @@ class SauceCog(commands.Cog):
                     _, _, _, _, fx_entries, _ = await fetch_twitter_details(url, session)
                     for candidates, _ in fx_entries:
                         for cand in candidates:
-                            if is_direct_image_url(cand) or "pbs.twimg.com" in cand:
+                            if (
+                                is_direct_image_url(cand) or "pbs.twimg.com" in cand
+                            ) and await validate_public_url(cand):
                                 return cand
                 except Exception:
                     pass
@@ -138,12 +139,15 @@ class SauceCog(commands.Cog):
                 entries, _, _ = await media_cog.resolve_gallery_dl(url)
                 for candidates, _ in entries:
                     for cand in candidates:
-                        if cand.startswith(("http://", "https://")):
+                        if cand.startswith(("http://", "https://")) and await validate_public_url(cand):
                             return cand
             except Exception:
                 pass
 
-        return await fetch_og_image_from_url(url, session)
+        og_image = await fetch_og_image_from_url(url, session)
+        if og_image and await validate_public_url(og_image):
+            return og_image
+        return None
 
     async def resolve_image_from_message(self, message: discord.Message) -> str | None:
         """Finds an image from a message, Caim-kun's linked upload, or a URL in the message text."""
@@ -181,7 +185,9 @@ class SauceCog(commands.Cog):
         }
         timeout = aiohttp.ClientTimeout(total=12)
         try:
-            async with session.get(image_url, headers=headers, timeout=timeout) as resp:
+            async with safe_request(
+                session, "GET", image_url, headers=headers, timeout=timeout
+            ) as resp:
                 if resp.status != 200:
                     return None
                 buf = bytearray()
@@ -191,9 +197,12 @@ class SauceCog(commands.Cog):
                         return None
                 if not buf:
                     return None
-                suffix = Path(urlparse(image_url).path).suffix.lower()
+                suffix = Path(urlparse(str(resp.url)).path).suffix.lower()
                 ext = suffix if suffix in SAUCE_IMAGE_EXTS else ".jpg"
                 return bytes(buf), ext
+        except SSRFBlockedError as e:
+            logger.warning(f"[Sauce] Blocked non-public Pixiv preview URL: {e}")
+            return None
         except Exception as e:
             logger.info(f"[Sauce] Failed to fetch Pixiv preview: {type(e).__name__}: {e}")
             return None
