@@ -1,65 +1,73 @@
-"""Timeout and cancellation handling for piped media subprocesses."""
+"""Runs downloaders and converters, and stops them together with everything they started."""
 
 import asyncio
 import logging
+import os
+import signal
+import subprocess
 
 logger = logging.getLogger("caim.process")
 CLEANUP_TIMEOUT = 5.0
 
 
-async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+def _kill_tree(proc: asyncio.subprocess.Process) -> None:
+    """Kills proc and its helpers, such as the ffmpeg that yt-dlp starts."""
     try:
-        if proc.returncode is None:
-            proc.kill()
-    except ProcessLookupError:
-        pass
-    except OSError:
-        logger.warning("Could not stop media process", exc_info=True)
+        if os.name != "nt":
+            # run_process made proc the leader of a group that its helpers belong to.
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.returncode is None:
+            # Finds helpers through their parent, so it has to run before the parent is gone.
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=CLEANUP_TIMEOUT,
+            )
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Could not stop the helpers of a media process", exc_info=True)
 
-    # Descendants may keep inherited pipes open after the direct child exits.
-    try:
-        await asyncio.wait_for(proc.wait(), CLEANUP_TIMEOUT)
-    except (TimeoutError, OSError):
-        logger.warning("Could not finish media process cleanup", exc_info=True)
 
-
-async def _finish_cleanup(proc: asyncio.subprocess.Process) -> None:
-    cleanup = asyncio.create_task(_stop_process(proc))
+async def _stop(proc: asyncio.subprocess.Process) -> None:
+    # taskkill can take a moment, so it runs in a thread. Another cancellation, as at
+    # shutdown, must not interrupt it and is raised once the processes are stopped.
+    killing = asyncio.get_running_loop().run_in_executor(None, _kill_tree, proc)
     cancelled = False
-    while not cleanup.done():
+    while not killing.done():
         try:
-            await asyncio.wait({cleanup})
+            await asyncio.wait({killing})
         except asyncio.CancelledError:
             cancelled = True
-    cleanup.result()
+
+    try:
+        if proc.returncode is None:
+            proc.kill()  # in case the tree could not be stopped
+        # Also waits for the pipes, which a helper that is still running keeps open.
+        await asyncio.wait_for(proc.wait(), CLEANUP_TIMEOUT)
+    except ProcessLookupError:
+        pass
+    except OSError:  # includes TimeoutError
+        logger.warning("Could not finish media process cleanup", exc_info=True)
     if cancelled:
         raise asyncio.CancelledError
 
 
-async def create_process(*args, **kwargs) -> asyncio.subprocess.Process:
-    creation = asyncio.create_task(asyncio.create_subprocess_exec(*args, **kwargs))
-    try:
-        await asyncio.wait({creation})
-    except asyncio.CancelledError:
-        # Creation can already own OS handles before it returns the Process.
-        while not creation.done():
-            try:
-                await asyncio.wait({creation})
-            except asyncio.CancelledError:
-                continue
-        if not creation.cancelled():
-            if (error := creation.exception()) is None:
-                await _finish_cleanup(creation.result())
-            else:
-                logger.warning("Process creation failed during cancellation", exc_info=error)
-        raise
-    return creation.result()
+async def run_process(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
+    """Runs cmd and returns its exit code, stdout and stderr.
 
-
-async def communicate(proc: asyncio.subprocess.Process, timeout: float) -> tuple[bytes, bytes]:
+    On a timeout (raises TimeoutError), cancellation or pipe error, cmd and the
+    programs it started are stopped first, so their files can be deleted.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,  # for os.killpg; ignored on Windows
+    )
     try:
-        return await asyncio.wait_for(proc.communicate(), timeout)
-    except (OSError, asyncio.CancelledError):
-        # TimeoutError and pipe I/O errors can both leave the child running.
-        await _finish_cleanup(proc)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+    except (Exception, asyncio.CancelledError):
+        await _stop(proc)
         raise
+    return proc.returncode, stdout, stderr

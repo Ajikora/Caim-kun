@@ -1,181 +1,300 @@
 import asyncio
+import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from media import transcode as media
-from media import process
+from cogs.media import MediaCog
+from cogs.song import SongCog
+from media import process, transcode
+
+# Stand-ins for a downloader and its ffmpeg. Both report to the test over a local
+# connection, which closes when they end, and end by themselves once the test closes it.
+HELPER = """
+import socket, sys
+held = open(sys.argv[2], "wb")
+link = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 30)
+link.sendall(b"h")
+link.recv(1)
+"""
+DOWNLOADER = """
+import socket, subprocess, sys
+port, held, helper, then = sys.argv[1:]
+subprocess.Popen([sys.executable, "-I", "-S", "-c", helper, port, held])
+link = socket.create_connection(("127.0.0.1", int(port)), 30)
+link.sendall(b"d")
+if then == "wait":
+    link.recv(1)
+"""
+SLEEP = [sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"]
+URL = "https://example.com/post"
+spawn = asyncio.create_subprocess_exec
 
 
-class SubprocessTests(unittest.IsolatedAsyncioTestCase):
-    async def test_pipe_read_failure_reaps_child(self):
-        child = await process.create_process(
-            sys._base_executable, "-c", "import time; time.sleep(10)",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.held = self.folder / "video.part"
+        self.links = asyncio.Queue()
+        self.connections = []
+        self.server = await asyncio.start_server(self.accept, "127.0.0.1", 0)
+        self.port = str(self.server.sockets[0].getsockname()[1])
+
+        # Lets a test skip ahead to a time limit; the timers themselves are real.
+        self.loop = asyncio.get_running_loop()
+        self.loop.set_debug(False)  # skipping ahead looks like a slow callback
+        self.skipped = 0.0
+        clock = self.loop.time
+        self.loop.time = lambda: clock() + self.skipped
+
+    async def asyncTearDown(self):
+        for reader, writer in self.connections:
+            if not reader.at_eof() and not writer.is_closing():
+                writer.write_eof()  # what is still running ends now
+                await self.ended(reader)
+            writer.close()
+        await asyncio.sleep(0.05)  # its output pipes close
+        self.server.close()
+
+    async def accept(self, reader, writer):
+        self.connections.append((reader, writer))
+        self.links.put_nowait((await reader.read(1), reader))
+
+    def downloader(self, then="wait"):
+        return [
+            sys.executable, "-I", "-S", "-c", DOWNLOADER, self.port, str(self.held), HELPER, then,
+        ]
+
+    async def started(self):
+        """Waits until both processes run; returns the connections of both."""
+        async with asyncio.timeout(20):
+            links = dict([await self.links.get(), await self.links.get()])
+        return links[b"d"], links[b"h"]
+
+    async def ended(self, link):
         try:
-            error = OSError("pipe read failed")
-            child.stdout.set_exception(error)
-            with self.assertRaises(OSError) as raised:
-                await process.communicate(child, 2)
-            self.assertIs(raised.exception, error)
-            self.assertIsNotNone(child.returncode)
+            async with asyncio.timeout(5):
+                return await link.read() == b""
+        except ConnectionResetError:
+            return True
+        except TimeoutError:
+            return False
+
+    async def assert_stopped(self, links):
+        self.held.unlink()  # fails on Windows while the helper has it open
+        for name, link in zip(("downloader", "helper"), links):
+            self.assertTrue(await self.ended(link), f"{name} still running")
+
+    def callers(self):
+        """Every use of an external program: name, time limit, result on a timeout, call."""
+        media = MediaCog.__new__(MediaCog)
+        media.gdl_config = media.cookies_file = self.folder / "missing"
+        song = SongCog.__new__(SongCog)
+        source = self.folder / "source.mp4"
+        source.write_bytes(b"synthetic")
+
+        def fallback(extractor):
+            async def call():
+                with patch("gallery_dl.extractor.find", return_value=extractor):
+                    return await media.fallback_cli_download(URL, self.folder, 10)
+            return call
+
+        return [
+            ("cover", 25, None, lambda: media.fetch_range_one_cover(URL, self.folder, 10)),
+            ("resolve", 30, ([], None, None), lambda: media.resolve_gallery_dl(URL)),
+            ("gallery-dl", 120, RuntimeError, fallback(object())),
+            ("yt-dlp", 120, RuntimeError, fallback(None)),
+            ("song yt-dlp", 45, None, lambda: song._download_with_ytdlp(URL, self.folder)),
+            ("song ffmpeg", 25, None, lambda: song._extract_audio_clip(source, self.folder)),
+            ("ffprobe", 15, None, lambda: transcode.compress_video_to_limit(source, 1)),
+            ("ffmpeg", 90, (-1, "timed out"), lambda: transcode._run_proc(["ffmpeg"])),
+        ]
+
+    def replace_programs(self):
+        """Makes every caller start the stand-in downloader, with the caller's own options."""
+        async def launch(*cmd, **options):
+            return await spawn(*self.downloader(), **options)
+
+        for target in (
+            patch.object(asyncio, "create_subprocess_exec", launch),
+            patch("shutil.which", return_value="synthetic"),
+            patch("cogs.song.validate_public_url", AsyncMock(return_value=True)),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+
+    async def test_cancelling_any_caller_stops_downloader_and_helper(self):
+        self.replace_programs()
+        for name, _, _, call in self.callers():
+            with self.subTest(name):
+                task = asyncio.create_task(call())
+                links = await self.started()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await self.assert_stopped(links)
+
+    async def test_time_limit_of_any_caller_stops_downloader_and_helper(self):
+        self.replace_programs()
+        cleanup = patch.object(process, "_kill_tree", wraps=process._kill_tree)
+        kill_tree = cleanup.start()
+        self.addCleanup(cleanup.stop)
+        for name, limit, expected, call in self.callers():
+            with self.subTest(name):
+                task = asyncio.create_task(call())
+                links = await self.started()
+                kill_tree.reset_mock()
+                self.skipped += limit - 10
+                await asyncio.sleep(0.05)
+                kill_tree.assert_not_called()  # not before its time limit
+                self.skipped += 10
+                done, _ = await asyncio.wait({task}, timeout=10)
+                self.assertTrue(done, "still waiting for the helper")
+                if expected is RuntimeError:
+                    with self.assertRaisesRegex(RuntimeError, "timed out after 2 minutes"):
+                        await task
+                else:
+                    self.assertEqual(await task, expected)
+                await self.assert_stopped(links)
+
+    async def test_other_processes_are_left_alone(self):
+        other = await spawn(*SLEEP)
+        try:
+            task = asyncio.create_task(process.run_process(self.downloader(), 60))
+            links = await self.started()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await self.assert_stopped(links)
+            self.assertIsNone(other.returncode)
         finally:
-            if child.returncode is None:
-                child.kill()
-            await asyncio.wait_for(child.wait(), 2)
+            other.kill()
+            await other.wait()
 
-    async def test_cancel_before_creation_returns_handle(self):
-        spawn = asyncio.create_subprocess_exec
-        started = asyncio.Event()
-        release = asyncio.Event()
-        children = []
+    async def test_shutdown_during_cleanup_still_stops_both(self):
+        begun, release = asyncio.Event(), threading.Event()
+        self.addCleanup(release.set)
+        kill_tree = process._kill_tree
 
-        async def launch(*args, **kwargs):
-            child = await spawn(*args, **kwargs)
-            children.append(child)
-            started.set()
-            await asyncio.wait_for(release.wait(), 3)
-            return child
+        def slow_kill(proc):
+            self.loop.call_soon_threadsafe(begun.set)
+            release.wait(20)
+            kill_tree(proc)
+
+        with patch.object(process, "_kill_tree", slow_kill):
+            task = asyncio.create_task(process.run_process(self.downloader(), 60))
+            links = await self.started()
+            self.skipped += 60
+            await asyncio.wait_for(begun.wait(), 5)
+            for _ in range(2):
+                # What asyncio.run does with everything that is still running.
+                for running in asyncio.all_tasks() - {asyncio.current_task()}:
+                    running.cancel()
+                await asyncio.sleep(0.01)
+            self.assertFalse(task.done(), "returned before the processes were stopped")
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        await self.assert_stopped(links)
+
+    async def test_pipe_error_stops_downloader_and_helper(self):
+        procs = []
+
+        async def launch(*cmd, **options):
+            procs.append(await spawn(*cmd, **options))
+            return procs[0]
 
         with patch.object(asyncio, "create_subprocess_exec", launch):
-            task = asyncio.create_task(media._run_proc([
-                sys._base_executable, "-c", "import time; time.sleep(8)"
-            ]))
-            try:
-                await asyncio.wait_for(started.wait(), 3)
-                task.cancel()
-                await asyncio.sleep(0)
-                task.cancel()
-                release.set()
-                with self.assertRaises(asyncio.CancelledError):
-                    await asyncio.wait_for(task, 3)
-                self.assertIsNotNone(children[0].returncode)
-            finally:
-                release.set()
-                for child in children:
-                    if child.returncode is None:
-                        child.kill()
-                    await asyncio.wait_for(child.wait(), 2)
+            task = asyncio.create_task(process.run_process(self.downloader(), 60))
+            links = await self.started()
+            error = OSError("pipe read failed")
+            procs[0].stdout.set_exception(error)
+            with self.assertRaises(OSError) as raised:
+                await task
+        self.assertIs(raised.exception, error)
+        await self.assert_stopped(links)
 
-    async def test_stalled_wait_exhausts_cleanup_budget(self):
-        proc = Mock(returncode=None)
-        proc.communicate = asyncio.Event().wait
-        proc.wait = asyncio.Event().wait
+    async def test_cancelling_during_start_leaves_no_process(self):
+        # asyncio itself stops a process whose start is cancelled; later steps are ours.
+        popens = []
+        init = subprocess.Popen.__init__
+
+        def record(popen, *args, **kwargs):
+            init(popen, *args, **kwargs)
+            if args[0][0] == sys.executable:
+                popens.append(popen)
+
+        with patch.object(subprocess.Popen, "__init__", record):
+            for steps in range(12):
+                task = asyncio.create_task(process.run_process(SLEEP, 60))
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                task.cancel()
+                with self.subTest(steps=steps), self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertGreater(len(popens), 5)
+        for popen in popens:
+            self.assertIsNotNone(popen.wait(5))
+
+    async def test_downloader_failure_is_reported_without_cleanup(self):
+        code = "import sys; print('out'); sys.stderr.write('bad link'); sys.exit(3)"
+        with patch.object(process, "_kill_tree") as kill_tree:
+            result = await process.run_process([sys.executable, "-c", code], 60)
+        self.assertEqual((result[0], result[1].strip(), result[2]), (3, b"out", b"bad link"))
+        kill_tree.assert_not_called()
+
+    async def test_helper_that_outlives_its_downloader(self):
+        task = asyncio.create_task(process.run_process(self.downloader(then="exit"), 60))
+        downloader, helper = await self.started()
+        self.assertTrue(await self.ended(downloader))
+        self.assertFalse(task.done(), "the helper still has the output pipes")
+        self.skipped += 60
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(task, process.CLEANUP_TIMEOUT * 3)
+        if os.name != "nt":
+            # On Windows nothing links the helper to a downloader that is already gone.
+            self.assertTrue(await self.ended(helper))
+
+    async def test_helper_that_cannot_be_stopped_does_not_block_the_caller(self):
+        broken = (
+            patch("media.process.subprocess.run", side_effect=FileNotFoundError("taskkill"))
+            if os.name == "nt"
+            else patch("media.process.os.killpg", side_effect=PermissionError)
+        )
         self.assertEqual(process.CLEANUP_TIMEOUT, 5)
-        with patch.object(process, "CLEANUP_TIMEOUT", 0.05), self.assertLogs("caim.process", "WARNING"):
-            with self.assertRaises(TimeoutError):
-                async with asyncio.timeout(1) as outer:
-                    await process.communicate(proc, 0.01)
-            self.assertFalse(outer.expired())
-        proc.kill.assert_called_once()
-
-    async def test_cancel_reaps_only_the_owned_child(self):
-        executable = sys._base_executable
-        spawn = asyncio.create_subprocess_exec
-        children = []
-
-        async def launch(*args, **kwargs):
-            child = await spawn(*args, **kwargs)
-            children.append(child)
-            return child
-
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            ready = folder / "ready"
-            held = folder / "held"
-            held.touch()
-            # The sibling uses the same executable and is independently owned.
-            sibling = await spawn(executable, "-c", "import time; time.sleep(10)")
-            code = (
-                "import pathlib, sys, time; f = open(sys.argv[1], 'rb'); "
-                "pathlib.Path(sys.argv[2]).touch(); time.sleep(10)"
-            )
-            try:
-                with patch.object(asyncio, "create_subprocess_exec", launch):
-                    task = asyncio.create_task(media._run_proc(
-                        [executable, "-c", code, str(held), str(ready)], timeout=8
-                    ))
-                    try:
-                        async with asyncio.timeout(4):
-                            while not ready.exists():
-                                await asyncio.sleep(0.01)
-                    finally:
-                        task.cancel()
-                        with self.assertRaises(asyncio.CancelledError):
-                            await asyncio.wait_for(task, 8)
-                self.assertIsNotNone(children[0].returncode)
-                self.assertIsNone(sibling.returncode)
-                held.rename(folder / "released")
-            finally:
-                for child in [sibling, *children]:
-                    if child.returncode is None:
-                        child.kill()
-                    await asyncio.wait_for(child.wait(), 4)
-
-    async def test_timeout_waits_for_child_cleanup(self):
-        proc = Mock(returncode=None)
-        async def communicate():
-            await asyncio.Future()
-        proc.communicate = communicate
-        proc.wait = AsyncMock(return_value=1)
-        with patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)):
-            self.assertEqual(await media._run_proc(["synthetic"], 0.01), (-1, "timed out"))
-        proc.kill.assert_called_once()
-        proc.wait.assert_awaited_once()
-
-    async def test_timeout_after_parent_exits_with_inherited_pipes(self):
-        executable = sys._base_executable
-        code = (
-            "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', "
-            "'import time; time.sleep(0.8)'], stdout=sys.stdout, stderr=sys.stderr)"
-        )
-        child = await asyncio.create_subprocess_exec(
-            executable, "-c", code,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            async with asyncio.timeout(3):
-                while child.returncode is None:
-                    await asyncio.sleep(0.01)
-            self.assertEqual(child.returncode, 0)
-            with (
-                patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=child)),
-                patch.object(child, "kill", side_effect=AssertionError("parent already exited")),
-            ):
-                self.assertEqual(await asyncio.wait_for(media._run_proc(["synthetic"], 0.02), 2), (-1, "timed out"))
-        finally:
-            await asyncio.wait_for(child.communicate(), 3)
-
-    async def test_cancellation_survives_repeated_cancel_and_wait_error(self):
-        started = asyncio.Event()
-        waiting = asyncio.Event()
-        release = asyncio.Event()
-        proc = Mock(returncode=None)
-
-        async def communicate():
-            started.set()
-            await asyncio.Future()
-
-        async def wait():
-            waiting.set()
-            await release.wait()
-            raise OSError("pipe cleanup")
-
-        proc.communicate = communicate
-        proc.wait = wait
-        with patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)):
-            task = asyncio.create_task(media._run_proc(["synthetic"]))
-            await asyncio.wait_for(started.wait(), 1)
+        with broken, patch.object(process, "CLEANUP_TIMEOUT", 0.2):
+            task = asyncio.create_task(process.run_process(self.downloader(), 60))
+            downloader, helper = await self.started()
             task.cancel()
-            await asyncio.wait_for(waiting.wait(), 1)
-            task.cancel()
-            await asyncio.sleep(0)
-            self.assertFalse(task.done())
-            release.set()
-            with self.assertLogs("caim.process", "WARNING"), self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 1)
-        proc.kill.assert_called_once()
+            with self.assertLogs("caim.process", "WARNING") as logs:
+                done, _ = await asyncio.wait({task}, timeout=3)
+        self.assertTrue(done, "still waiting for the pipes of the helper")
+        self.assertTrue(task.cancelled())
+        self.assertEqual(len(logs.records), 2)
+        self.assertTrue(await self.ended(downloader))
+        self.assertFalse(helper.at_eof())
+
+    async def test_posix_calls_simulated(self):
+        # Only checks which calls are made. On Linux and macOS the tests above use them.
+        proc = Mock(pid=4321, returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+        with patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)) as start:
+            await process.run_process(["synthetic"], 60)
+        self.assertIs(start.await_args.kwargs["start_new_session"], True)
+        posix = SimpleNamespace(name="posix", killpg=Mock())
+        with (
+            patch.object(process, "os", posix),
+            patch.object(process, "signal", SimpleNamespace(SIGKILL=9)),
+        ):
+            process._kill_tree(proc)
+        posix.killpg.assert_called_once_with(4321, 9)
+
+
+if __name__ == "__main__":
+    unittest.main()

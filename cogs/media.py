@@ -36,6 +36,7 @@ from media.extractors import (
     fetch_rednote_fallback,
     fetch_twitter_post,
 )
+from media.process import run_process
 from media.state import (
     COOKIES_FILE,
     DEFAULT_USER_AGENT,
@@ -55,7 +56,6 @@ from media.state import (
     save_user_prefs,
     set_user_platform_enabled,
 )
-from media.process import communicate, create_process
 from media.transcode import (
     DEFAULT_DM_UPLOAD_LIMIT,
     GALLERY_OPTIMIZE_THRESHOLD,
@@ -403,13 +403,8 @@ class MediaCog(commands.Cog):
             cmd.append("--write-metadata")
         cmd += ["-D", str(target_dir), url]
 
-        proc = await create_process(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         try:
-            await communicate(proc, 25)
+            await run_process(cmd, timeout=25)
         except asyncio.TimeoutError:
             return None
 
@@ -744,13 +739,8 @@ class MediaCog(commands.Cog):
     ) -> tuple[list[tuple[list[str], dict]], str | None, str | None]:
         """Resolves direct media URLs (with fast candidates first), headers, author, and caption."""
         cmd = self._gdl_base_cmd() + ["-J", url]
-        proc = await create_process(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         try:
-            stdout, stderr = await communicate(proc, 30)
+            returncode, stdout, stderr = await run_process(cmd, timeout=30)
         except asyncio.TimeoutError:
             return [], None, None
 
@@ -758,7 +748,7 @@ class MediaCog(commands.Cog):
             err_str = stderr.decode("utf-8", errors="replace").strip()
             await self.notify_cookie_expiry(url, err_str)
 
-        if proc.returncode != 0 or not stdout:
+        if returncode != 0 or not stdout:
             return [], None, None
 
         try:
@@ -964,13 +954,8 @@ class MediaCog(commands.Cog):
                 str(target_dir),
                 url,
             ]
-            proc = await create_process(
-                *gdl_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
             try:
-                _, gdl_err = await communicate(proc, 120)
+                _, _, gdl_err = await run_process(gdl_cmd, timeout=120)
             except asyncio.TimeoutError:
                 raise RuntimeError("Download timed out after 2 minutes.")
 
@@ -1018,13 +1003,8 @@ class MediaCog(commands.Cog):
                 yt_cmd += ["--cookies", str(self.cookies_file)]
             yt_cmd.append(url)
 
-            proc = await create_process(
-                *yt_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
             try:
-                _, yt_err = await communicate(proc, 120)
+                _, _, yt_err = await run_process(yt_cmd, timeout=120)
             except asyncio.TimeoutError:
                 raise RuntimeError("Video download timed out after 2 minutes.")
 
