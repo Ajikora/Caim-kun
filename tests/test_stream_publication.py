@@ -6,6 +6,10 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from cogs import media
 
+# The responses are simulated, so nothing connects to this address. As a public IP
+# address it passes the bot's address check without a DNS lookup.
+SITE = "https://1.1.1.1"
+
 
 class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_uses_the_successful_responses_media_type(self):
@@ -29,7 +33,7 @@ class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
             cog.get_http_session.return_value.get.side_effect = requests
             with patch.object(asyncio, "sleep", AsyncMock()):
                 result = await media.MediaCog.parallel_download_urls(
-                    cog, [(["https://example.test/clip"], {})], folder, Mock()
+                    cog, [([f"{SITE}/clip"], {})], folder, Mock()
                 )
             expected = folder / "0000.png"
             self.assertEqual(result, [expected])
@@ -45,11 +49,14 @@ class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
         session.get.return_value.__aenter__.return_value = response
         cog.get_http_session.return_value = session
         return media.MediaCog.parallel_download_urls(
-            cog, [(["https://example.test/clip.jpg"], {})], folder, Mock()
+            cog, [([f"{SITE}/clip.jpg"], {})], folder, Mock()
         )
 
     async def test_interrupted_response_is_invisible_to_fallback(self):
+        attempts = []
+
         async def chunks(size):
+            attempts.append(size)
             yield b"partial"
             raise OSError("interrupted stream")
 
@@ -59,6 +66,7 @@ class MediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, [])
             self.assertEqual(list(folder.glob("*.jpg")), [])
             self.assertEqual(list(folder.glob("*.part")), [])
+            self.assertEqual(len(attempts), 2)
 
     async def test_cancel_during_stream(self):
         for locked in (False, True):

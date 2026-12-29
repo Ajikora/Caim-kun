@@ -9,6 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from cogs import media
+from media.urls import validate_public_url
 
 real_sleep = asyncio.sleep
 
@@ -24,6 +25,7 @@ class DownloadTransferTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
+        self.requests = []
         app = web.Application()
         app.router.add_get("/{kind}/{name}", self.answer)
         self.server = TestServer(app)
@@ -31,7 +33,10 @@ class DownloadTransferTests(unittest.IsolatedAsyncioTestCase):
         await self.server.start_server()
 
     async def answer(self, request):
+        self.requests.append(request.path)
         kind, name = request.match_info["kind"], request.match_info["name"]
+        if kind == "redirect":
+            raise web.HTTPFound(f"http://localhost:{self.server.port}/whole/{name}")
         body = b"" if kind == "empty" else body_of(name)
         response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
         if kind != "unsized":
@@ -44,13 +49,19 @@ class DownloadTransferTests(unittest.IsolatedAsyncioTestCase):
         await response.write(body)
         return response
 
+    async def check_address(self, url):
+        # The bot refuses local addresses. Only this test's own server is let through.
+        return url.startswith(str(self.server.make_url("/"))) or await validate_public_url(url)
+
     async def download(self, *paths):
         entries = [([str(self.server.make_url(path))], {}) for path in paths]
         async with aiohttp.ClientSession() as session:
             cog = Mock(spec=media.MediaCog, cookies_file=self.folder / "missing")
             cog.get_http_session.return_value = session
             # Retry at once instead of after half a second
-            with patch.object(asyncio, "sleep", lambda delay: real_sleep(0)):
+            with patch.object(asyncio, "sleep", lambda delay: real_sleep(0)), patch(
+                "media.network.validate_public_url", self.check_address
+            ):
                 return await media.MediaCog.parallel_download_urls(
                     cog, entries, self.folder, Mock(update=AsyncMock())
                 )
@@ -58,6 +69,8 @@ class DownloadTransferTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_cut_connection_leaves_no_file(self):
         self.assertEqual(await self.download("/cut/a.jpg"), [])
         self.assertEqual(list(self.folder.iterdir()), [])
+        # Without requests, the folder would be empty for the wrong reason
+        self.assertEqual(self.requests, ["/cut/a.jpg"] * 2)
 
     async def test_a_gallery_keeps_every_complete_file(self):
         names = [f"{number}.jpg" for number in range(8)]
@@ -71,6 +84,13 @@ class DownloadTransferTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(media, "MAX_DOWNLOAD_BYTES", 100_000):
             self.assertEqual(await self.download("/empty/a.jpg", "/unsized/b.jpg"), [])
         self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(sorted(self.requests), ["/empty/a.jpg", "/unsized/b.jpg"])
+
+    async def test_other_local_addresses_stay_blocked(self):
+        with self.assertLogs("caim.media", "WARNING") as logs:
+            self.assertEqual(await self.download("/redirect/a.jpg"), [])
+        self.assertIn("Blocked non-public media URL", logs.output[0])
+        self.assertEqual(self.requests, ["/redirect/a.jpg"])
 
 
 if __name__ == "__main__":
