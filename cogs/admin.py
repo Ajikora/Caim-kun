@@ -13,11 +13,16 @@ from media.dialogue import DIALOGUE_POOLS
 from media.state import (
     COOKIES_FILE,
     LOG_FILE,
+    get_guild_autoembed_policy,
+    get_guild_caption_position,
     list_cookie_domains,
+    load_guild_settings,
     load_ignored_channels,
     load_maintenance_state,
     save_ignored_channels,
     save_maintenance_state,
+    set_guild_autoembed_policy,
+    set_guild_caption_position,
 )
 
 DEFAULT_ACTIVITY = discord.Activity(
@@ -28,6 +33,7 @@ _MEDIA_SUBMODULES = (
     "media.state",
     "media.dialogue",
     "media.urls",
+    "media.network",
     "media.captions",
     "media.transcode",
     "media.extractors",
@@ -93,8 +99,27 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
                 description="Just paste a supported link and I'll handle the rest! Here are a few handy tricks:",
             )
             embed.add_field(
-                name="Skip Embedding",
-                value="Wrap a link like `<https://example.com>` and I'll pretend I didn't see it.",
+                name="Skip Embedding (`<...>` vs `!`)",
+                value=(
+                    "Wrap a link like `<https://example.com>` and I'll ignore it (and Discord hides its preview too).\n"
+                    "Put `!` right before a link like `!https://example.com` and I'll skip it while leaving Discord's native or fixer embed intact!"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Per-User Platform Toggles (`/autoembed` or `!autoembed`)",
+                value=(
+                    "Everything's **ON** by default, and `/autoembed` lets you turn individual sites "
+                    "(Twitter/X, Instagram, TikTok, etc.) on or off for just your own links!"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="On-Demand Embedding (`@Caim-kun`, Reply, `/embed`, `Embed Media`)",
+                value=(
+                    "Even if a site is toggled off, you can still ask me to grab a link anytime by pinging `@Caim-kun` with it, "
+                    "replying to me with a link, using `/embed` (`!embed`), or right-clicking **Apps → Embed Media**! (ﾉ´ヮ´)ﾉ"
+                ),
                 inline=False,
             )
             embed.add_field(
@@ -124,8 +149,27 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
                 description="Paste a link and I'll take care of it. Keep these rules in mind so we stay efficient:",
             )
             embed.add_field(
-                name="Skip Embedding",
-                value="Wrap a link like `<https://example.com>` if you want me to ignore it.",
+                name="Skip Embedding (`<...>` vs `!`)",
+                value=(
+                    "Use `<https://example.com>` if you want me to skip it and suppress Discord's preview.\n"
+                    "Use `!https://example.com` if you want me to skip it while keeping Discord's native or fixer embed intact."
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Per-User Platform Toggles (`/autoembed` or `!autoembed`)",
+                value=(
+                    "Auto-embedding is **ON** by default. Run `/autoembed` to disable or re-enable specific platforms "
+                    "(Twitter/X, Instagram, TikTok, etc.) for your own messages without bothering anyone else."
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="On-Demand Embedding (`@Caim-kun`, Reply, `/embed`, `Embed Media`)",
+                value=(
+                    "Even with a platform toggled off, you can force an embed by pinging `@Caim-kun`, "
+                    "replying to me with a link, running `/embed` (`!embed`), or picking **Apps → Embed Media**. (¬_¬)"
+                ),
                 inline=False,
             )
             embed.add_field(
@@ -151,8 +195,8 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
     if section == "sauce":
         if is_happy:
             embed = discord.Embed(
-                title="Sauce Lookup Commands",
-                description="Trying to track down an artist? Leave it to me! Works in both servers and DMs.",
+                title="Sauce & Song Lookup Commands",
+                description="Trying to track down an artist or a catchy song? Leave it to me! Works in both servers and DMs.",
             )
             embed.add_field(
                 name="`/sauce` or `!sauce`",
@@ -167,10 +211,15 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
                 value="Right-click (or long-press on mobile) any message with an image and pick **Find Sauce** for a private lookup only you can see. (ﾉ´ヮ´)ﾉ",
                 inline=False,
             )
+            embed.add_field(
+                name="`/song`, `!song`, or `Apps -> Find Song`",
+                value="Pass a video/audio file or link (or right-click a video message) and I'll listen to it with Shazam to tell you what song is playing! ٩(ˊᗜˋ)و",
+                inline=False,
+            )
         else:
             embed = discord.Embed(
-                title="Sauce Lookup Commands",
-                description="Lost the source to an image? Fine, I'll look it up. Works in servers and DMs.",
+                title="Sauce & Song Lookup Commands",
+                description="Lost the source to an image or song? Fine, I'll look it up. Works in servers and DMs.",
             )
             embed.add_field(
                 name="`/sauce` or `!sauce`",
@@ -185,6 +234,11 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
                 value="Right-click (or long-press on mobile) any message with an image and hit **Find Sauce** for a private result. No need to clutter chat.",
                 inline=False,
             )
+            embed.add_field(
+                name="`/song`, `!song`, or `Apps -> Find Song`",
+                value="Give me a video/audio clip or link (or right-click a video) and I'll Shazam the track for you. (¬_¬)",
+                inline=False,
+            )
         return embed
 
     if section == "admin":
@@ -195,7 +249,17 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
             )
             embed.add_field(
                 name="`/ignore` or `!ignore`",
-                value="Needs **Manage Channels**. Turns my auto-embedding on or off in this channel so I stay out of the way.",
+                value="Needs **Manage Channels**. Turns my auto-embedding on or off in this channel so I stay out of the way (`/embed`, `Embed Media`, `/sauce`, and `/song` still work!).",
+                inline=False,
+            )
+            embed.add_field(
+                name="Caption Placement (`/captions` or `!captions`)",
+                value="Needs **Manage Server**. Toggles whether I post captions **above** or **below** directly uploaded media in this server.",
+                inline=False,
+            )
+            embed.add_field(
+                name="Server Auto-Embed Override (`/serverembed` or `!serverembed`)",
+                value="Needs **Manage Server**. Pick `respect` (default: follow each user's `/autoembed`), `force_on` (always auto-embed), or `force_off` (on-demand only for everyone).",
                 inline=False,
             )
             embed.add_field(
@@ -216,6 +280,16 @@ def build_help_embed(section: str, mode: str) -> discord.Embed:
             embed.add_field(
                 name="`/ignore` or `!ignore`",
                 value="Requires **Manage Channels**. Toggles auto-embedding on or off in the current channel.",
+                inline=False,
+            )
+            embed.add_field(
+                name="Caption Placement (`/captions` or `!captions`)",
+                value="Requires **Manage Server**. Switches whether I post captions **above** or **below** directly uploaded media in this server.",
+                inline=False,
+            )
+            embed.add_field(
+                name="Server Auto-Embed Override (`/serverembed` or `!serverembed`)",
+                value="Requires **Manage Server**. Set to `respect` (default: honor `/autoembed`), `force_on` (override user OFF toggles), or `force_off` (on-demand only server-wide).",
                 inline=False,
             )
             embed.add_field(
@@ -307,7 +381,7 @@ class HelpSelect(discord.ui.Select):
             discord.SelectOption(
                 label="Auto-Embedding & Links",
                 value="media",
-                description="Skip links, spoilers, delete button, translations",
+                description="Skip links, toggles, on-demand, spoilers, translations",
                 default=(current_section == "media"),
             ),
             discord.SelectOption(
@@ -319,7 +393,7 @@ class HelpSelect(discord.ui.Select):
             discord.SelectOption(
                 label="Server Admin Commands",
                 value="admin",
-                description="/ignore, /status, and mod cleanup tools",
+                description="/ignore, /captions, /status, and mod cleanup tools",
                 default=(current_section == "admin"),
             ),
             discord.SelectOption(
@@ -595,6 +669,129 @@ class AdminCog(commands.Cog):
         await ctx.reply(msg, mention_author=False, ephemeral=True)
 
     @commands.hybrid_command(
+        name="captions",
+        description="Set whether Caim posts captions above or below uploaded media (Manage Server)",
+    )
+    @app_commands.default_permissions(manage_guild=True)
+    @commands.guild_only()
+    @app_commands.describe(
+        position="Place captions above or below uploaded media (leave blank to toggle)"
+    )
+    async def toggle_captions(
+        self,
+        ctx: commands.Context,
+        position: Optional[Literal["above", "below"]] = None,
+    ):
+        """Toggles or sets whether Caim posts captions above or below uploaded media in this server."""
+        is_owner = await self.bot.is_owner(ctx.author)
+        if not is_owner and not ctx.author.guild_permissions.manage_guild:
+            await ctx.reply(
+                "You need the **Manage Server** permission to use this.",
+                mention_author=False,
+                ephemeral=True,
+            )
+            return
+
+        settings = load_guild_settings()
+        current = get_guild_caption_position(settings, ctx.guild.id)
+        new_pos = (
+            position
+            if position is not None
+            else ("above" if current == "below" else "below")
+        )
+        set_guild_caption_position(settings, ctx.guild.id, new_pos)
+
+        media_cog = self.bot.get_cog("MediaCog")
+        if media_cog is not None and hasattr(media_cog, "guild_settings"):
+            media_cog.guild_settings = settings
+
+        mode = random.choice(("happy", "blunt"))
+        if new_pos == "above":
+            msg = (
+                "Got it! Captions in this server will now be posted **above** uploaded media! (・ω・)ノ"
+                if mode == "happy"
+                else "Fine, captions go **above** uploaded media in this server now. Happy? (¬_¬)"
+            )
+        else:
+            msg = (
+                "Got it! Captions in this server will now be posted **below** uploaded media! (・ω・)ノ"
+                if mode == "happy"
+                else "All right, captions stay **below** uploaded media in this server now. (￣^￣)"
+            )
+
+        await ctx.reply(msg, mention_author=False, ephemeral=True)
+
+    @commands.hybrid_command(
+        name="serverembed",
+        description="Override personal /autoembed settings for this server (Manage Server)",
+    )
+    @app_commands.default_permissions(manage_guild=True)
+    @commands.guild_only()
+    @app_commands.describe(
+        policy="respect (default), force_on (ignore user OFF), or force_off (on-demand only)"
+    )
+    async def server_autoembed_policy(
+        self,
+        ctx: commands.Context,
+        policy: Optional[Literal["respect", "force_on", "force_off"]] = None,
+    ):
+        """Sets or views the server-wide override policy for personal /autoembed preferences."""
+        is_owner = await self.bot.is_owner(ctx.author)
+        if not is_owner and not ctx.author.guild_permissions.manage_guild:
+            await ctx.reply(
+                "You need the **Manage Server** permission to use this.",
+                mention_author=False,
+                ephemeral=True,
+            )
+            return
+
+        mode = random.choice(("happy", "blunt"))
+        settings = load_guild_settings()
+        if policy is None:
+            current = get_guild_autoembed_policy(settings, ctx.guild.id)
+            if mode == "happy":
+                msg = (
+                    f"This server's auto-embed policy is currently **`{current}`**! (・ω・)ノ\n"
+                    "Pick `respect` (default: follow each user's `/autoembed`), "
+                    "`force_on` (auto-embed even if a user turned it off), or "
+                    "`force_off` (on-demand only for everyone)."
+                )
+            else:
+                msg = (
+                    f"Current server policy: **`{current}`**. (¬_¬)\n"
+                    "Options: `respect` (honor `/autoembed`), `force_on` (override user OFF toggles), "
+                    "or `force_off` (disable auto-embedding for everyone—on-demand still works)."
+                )
+            await ctx.reply(msg, mention_author=False, ephemeral=True)
+            return
+
+        set_guild_autoembed_policy(settings, ctx.guild.id, policy)
+        media_cog = self.bot.get_cog("MediaCog")
+        if media_cog is not None and hasattr(media_cog, "guild_settings"):
+            media_cog.guild_settings = settings
+
+        if policy == "respect":
+            msg = (
+                "Got it! This server is back to **`respect`**—I'll follow everyone's personal `/autoembed` settings! (・ω・)ノ"
+                if mode == "happy"
+                else "Back to **`respect`**. Everyone gets their own `/autoembed` rules again. (￣^￣)"
+            )
+        elif policy == "force_on":
+            msg = (
+                "Got it! Set to **`force_on`**—I'll auto-embed links here even if someone turned `/autoembed` off! (`!https://...` and `<https://...>` still skip individual links.) (・ω・)ノ"
+                if mode == "happy"
+                else "Fine, **`force_on`**. I'll override personal `/autoembed` OFF toggles in this server. (`!https://...` and `<https://...>` still skip links.) (¬_¬)"
+            )
+        else:
+            msg = (
+                "Got it! Set to **`force_off`**—auto-embedding is paused for everyone here, though `@Caim-kun`, replies, `/embed`, and **Apps → Embed Media** still work! (・ω・)ノ"
+                if mode == "happy"
+                else "Set to **`force_off`**. No more auto-embedding in this server—people can ping `@Caim-kun`, reply to me, or use `/embed` / **Apps → Embed Media**. ( ￣っ￣)"
+            )
+
+        await ctx.reply(msg, mention_author=False, ephemeral=True)
+
+    @commands.hybrid_command(
         name="maintenance",
         description="Turn maintenance mode on or off (leave blank while active to turn off)",
     )
@@ -645,7 +842,7 @@ class AdminCog(commands.Cog):
     async def reload_cogs(
         self,
         ctx: commands.Context,
-        cog_name: Optional[Literal["media", "sauce", "admin"]] = None,
+        cog_name: Optional[Literal["media", "sauce", "song", "admin"]] = None,
     ):
         """Reloads one cog (/reload media) or all cogs (/reload)."""
         cogs_dir = Path("cogs")
@@ -827,6 +1024,8 @@ class AdminCog(commands.Cog):
     @view_logs.error
     @toggle_maintenance.error
     @toggle_ignore.error
+    @toggle_captions.error
+    @server_autoembed_policy.error
     async def admin_error(self, ctx: commands.Context, error: commands.CommandError):
         if isinstance(error, commands.NotOwner):
             if ctx.interaction:
