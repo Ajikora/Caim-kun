@@ -36,6 +36,14 @@ from media.extractors import (
     fetch_rednote_fallback,
     fetch_twitter_post,
 )
+from media.network import (
+    LocalSSRFProxy,
+    SSRFBlockedError,
+    YTDLP_SAFE_ARGS,
+    build_proxy_subprocess_env,
+    create_safe_http_session,
+    safe_request,
+)
 from media.process import run_process
 from media.state import (
     COOKIES_FILE,
@@ -92,6 +100,7 @@ from media.urls import (
     parse_fixers_markdown,
     to_bilibili_embed_url,
     to_pixiv_master_url,
+    validate_public_url,
 )
 
 logger = logging.getLogger("caim.media")
@@ -125,6 +134,7 @@ class MediaCog(commands.Cog):
         self._on_demand_bag: list[tuple[str, str]] = []
         self._last_on_demand: tuple[str, str] | None = None
         self._own_session: aiohttp.ClientSession | None = None
+        self._own_proxy: LocalSSRFProxy | None = None
 
         if self.gdl_config.exists() and self.gdl_config.stat().st_size > 2:
             try:
@@ -153,10 +163,19 @@ class MediaCog(commands.Cog):
         if session is not None and not session.closed:
             return session
         if self._own_session is None or self._own_session.closed:
-            self._own_session = aiohttp.ClientSession(
-                headers={"User-Agent": DEFAULT_USER_AGENT}
-            )
+            self._own_session = create_safe_http_session()
         return self._own_session
+
+    async def get_egress_proxy_url(self) -> str | None:
+        """Returns the shared loopback SSRF proxy URL, starting a cog-owned fallback if needed."""
+        proxy = getattr(self.bot, "egress_proxy", None)
+        if proxy is not None and proxy.proxy_url:
+            return proxy.proxy_url
+        if self._own_proxy is None:
+            self._own_proxy = LocalSSRFProxy()
+        if not self._own_proxy.proxy_url:
+            await self._own_proxy.start()
+        return self._own_proxy.proxy_url
 
     def get_uploaded_message_ids(self, source_id: int) -> list[int]:
         """Returns bot upload message IDs associated with a source message ID."""
@@ -168,6 +187,9 @@ class MediaCog(commands.Cog):
             self.embed_ctx_menu.name, type=self.embed_ctx_menu.type
         )
         self.sync_fixers_task.cancel()
+        if self._own_proxy is not None:
+            await self._own_proxy.close()
+            self._own_proxy = None
         if self._own_session is not None and not self._own_session.closed:
             await self._own_session.close()
             self._own_session = None
@@ -348,8 +370,10 @@ class MediaCog(commands.Cog):
         except discord.HTTPException:
             pass
 
-    def _gdl_base_cmd(self) -> list[str]:
-        cmd = [sys.executable, "-m", "gallery_dl"]
+    def _gdl_base_cmd(self, proxy_url: str | None = None) -> list[str]:
+        cmd = [sys.executable, "-m", "gallery_dl", "--blacklist", "directlink"]
+        if proxy_url:
+            cmd += ["--proxy", proxy_url]
         if self.gdl_config.exists() and self.gdl_config.stat().st_size > 2:
             cmd += ["-c", str(self.gdl_config)]
         if self.cookies_file.exists():
@@ -357,6 +381,9 @@ class MediaCog(commands.Cog):
         return cmd
 
     def _is_supported_normalized_url(self, normalized: str) -> bool:
+        if not is_safe_public_url(normalized):
+            return False
+
         host = urlparse(normalized).netloc.lower()
         if any(host == d or host.endswith(f".{d}") for d in IGNORED_DOMAINS):
             return False
@@ -365,7 +392,10 @@ class MediaCog(commands.Cog):
         if is_extra:
             return True
         try:
-            return gallery_dl.extractor.find(normalized) is not None
+            extractor = gallery_dl.extractor.find(normalized)
+            if extractor is None:
+                return False
+            return getattr(extractor, "category", "") not in ("directlink", "generic")
         except Exception:
             return False
 
@@ -398,13 +428,16 @@ class MediaCog(commands.Cog):
         self, url: str, target_dir: Path, max_file_bytes: int, write_metadata: bool = False
     ) -> Path | None:
         """Uses gallery-dl --range 1 to grab the full-resolution page 1 cover."""
-        cmd = self._gdl_base_cmd() + ["--range", "1", "--filesize-max", "150M"]
+        proxy_url = await self.get_egress_proxy_url()
+        cmd = self._gdl_base_cmd(proxy_url) + ["--range", "1", "--filesize-max", "150M"]
         if write_metadata:
             cmd.append("--write-metadata")
         cmd += ["-D", str(target_dir), url]
 
         try:
-            await run_process(cmd, timeout=25)
+            await run_process(
+                cmd, timeout=25, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
             return None
 
@@ -437,6 +470,10 @@ class MediaCog(commands.Cog):
             delete_user_id if delete_user_id is not None else message.author.id
         )
         effective_source_id = 0 if synthetic_source else message.id
+
+        if not await validate_public_url(url):
+            logger.warning(f"[Media] Blocked non-public URL in handle_url: {url}")
+            return "failed"
         api_url = "https://api.e-hentai.org/api.php"
         payload = {
             "method": "gdata",
@@ -531,20 +568,30 @@ class MediaCog(commands.Cog):
                     cand_host = urlparse(cand).netloc
                     cand_cookies = load_cookies_for_host(self.cookies_file, cand_host)
                     try:
-                        async with session.get(
+                        async with safe_request(
+                            session,
+                            "GET",
                             cand,
                             headers=headers,
                             cookies=cand_cookies or None,
                             timeout=timeout,
                         ) as t_resp:
                             if t_resp.status == 200:
-                                raw = await t_resp.read()
-                                if raw:
-                                    suffix = Path(urlparse(cand).path).suffix.lower()
+                                buf = bytearray()
+                                async for chunk in t_resp.content.iter_chunked(65536):
+                                    buf.extend(chunk)
+                                    if len(buf) > MAX_DOWNLOAD_BYTES:
+                                        buf.clear()
+                                        break
+                                if buf:
+                                    suffix = Path(urlparse(str(t_resp.url)).path).suffix.lower()
                                     ext = suffix if suffix in IMAGE_EXTS else ".jpg"
                                     cover_path = tmp_path / f"cover{ext}"
-                                    cover_path.write_bytes(raw)
+                                    cover_path.write_bytes(bytes(buf))
                                     break
+                    except SSRFBlockedError as e:
+                        logger.warning(f"[Media] Blocked thumbnail URL {cand}: {e}")
+                        continue
                     except Exception:
                         continue
 
@@ -600,6 +647,10 @@ class MediaCog(commands.Cog):
             delete_user_id if delete_user_id is not None else message.author.id
         )
         effective_source_id = 0 if synthetic_source else message.id
+
+        if not await validate_public_url(url):
+            logger.warning(f"[Media] Blocked non-public URL in handle_url: {url}")
+            return "failed"
         guild_limit = (
             max(message.guild.filesize_limit, DEFAULT_DM_UPLOAD_LIMIT)
             if message.guild
@@ -707,6 +758,10 @@ class MediaCog(commands.Cog):
             delete_user_id if delete_user_id is not None else message.author.id
         )
         effective_source_id = 0 if synthetic_source else message.id
+
+        if not await validate_public_url(url):
+            logger.warning(f"[Media] Blocked non-public URL in handle_url: {url}")
+            return "failed"
         embed_url = to_bilibili_embed_url(url)
         if not embed_url or (
             not synthetic_source and message.id in self.deleted_sources
@@ -738,9 +793,24 @@ class MediaCog(commands.Cog):
         self, url: str
     ) -> tuple[list[tuple[list[str], dict]], str | None, str | None]:
         """Resolves direct media URLs (with fast candidates first), headers, author, and caption."""
-        cmd = self._gdl_base_cmd() + ["-J", url]
+        if not is_safe_public_url(url):
+            return [], None, None
         try:
-            returncode, stdout, stderr = await run_process(cmd, timeout=30)
+            extractor = gallery_dl.extractor.find(url)
+        except Exception:
+            extractor = None
+        if extractor is not None and getattr(extractor, "category", "") in (
+            "directlink",
+            "generic",
+        ):
+            return [], None, None
+
+        proxy_url = await self.get_egress_proxy_url()
+        cmd = self._gdl_base_cmd(proxy_url) + ["-J", url]
+        try:
+            returncode, stdout, stderr = await run_process(
+                cmd, timeout=30, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
             return [], None, None
 
@@ -835,7 +905,9 @@ class MediaCog(commands.Cog):
                             req_cookies = load_cookies_for_host(
                                 self.cookies_file, parsed.netloc
                             )
-                            async with session.get(
+                            async with safe_request(
+                                session,
+                                "GET",
                                 media_url,
                                 headers=extra_headers or None,
                                 cookies=req_cookies or None,
@@ -911,6 +983,11 @@ class MediaCog(commands.Cog):
                                         f"⏳ Downloading files... ({completed}/{total})"
                                     )
                                 return out_path
+                        except SSRFBlockedError as e:
+                            logger.warning(
+                                f"[Media] Blocked non-public media URL {media_url}: {e}"
+                            )
+                            break
                         except Exception as e:
                             logger.info(
                                 f"[Media] Fetch attempt {attempt + 1} failed for {media_url}: "
@@ -937,14 +1014,20 @@ class MediaCog(commands.Cog):
     ) -> tuple[list[Path], str | None, str | None]:
         """Fallback for complex extractors (ugoira, m3u8 streams, yt-dlp videos)."""
         files: list[Path] = []
+        proxy_url = await self.get_egress_proxy_url()
+        proxy_env = build_proxy_subprocess_env(proxy_url)
 
         try:
-            has_gdl_extractor = gallery_dl.extractor.find(url) is not None
+            extractor = gallery_dl.extractor.find(url)
+            has_gdl_extractor = (
+                extractor is not None
+                and getattr(extractor, "category", "") not in ("directlink", "generic")
+            )
         except Exception:
             has_gdl_extractor = False
 
         if has_gdl_extractor:
-            gdl_cmd = self._gdl_base_cmd() + [
+            gdl_cmd = self._gdl_base_cmd(proxy_url) + [
                 "--filesize-max",
                 "150M",
                 "--ugoira",
@@ -955,7 +1038,7 @@ class MediaCog(commands.Cog):
                 url,
             ]
             try:
-                _, _, gdl_err = await run_process(gdl_cmd, timeout=120)
+                _, _, gdl_err = await run_process(gdl_cmd, timeout=120, env=proxy_env)
             except asyncio.TimeoutError:
                 raise RuntimeError("Download timed out after 2 minutes.")
 
@@ -981,6 +1064,7 @@ class MediaCog(commands.Cog):
                 sys.executable,
                 "-m",
                 "yt_dlp",
+                *YTDLP_SAFE_ARGS,
                 "--write-info-json",
                 "--no-playlist",
                 "-f",
@@ -990,6 +1074,8 @@ class MediaCog(commands.Cog):
                 "-o",
                 str(target_dir / "%(id)s.%(ext)s"),
             ]
+            if proxy_url:
+                yt_cmd += ["--proxy", proxy_url]
             if host_matches(url, ("bilibili.com", "b23.tv")):
                 yt_cmd += [
                     "--http-chunk-size",
@@ -1004,7 +1090,7 @@ class MediaCog(commands.Cog):
             yt_cmd.append(url)
 
             try:
-                _, _, yt_err = await run_process(yt_cmd, timeout=120)
+                _, _, yt_err = await run_process(yt_cmd, timeout=120, env=proxy_env)
             except asyncio.TimeoutError:
                 raise RuntimeError("Video download timed out after 2 minutes.")
 
@@ -1663,6 +1749,10 @@ class MediaCog(commands.Cog):
             delete_user_id if delete_user_id is not None else message.author.id
         )
         effective_source_id = 0 if synthetic_source else message.id
+
+        if not await validate_public_url(url):
+            logger.warning(f"[Media] Blocked non-public URL in handle_url: {url}")
+            return "failed"
 
         def is_deleted() -> bool:
             return not synthetic_source and message.id in self.deleted_sources

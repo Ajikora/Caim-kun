@@ -6,11 +6,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
 from media.captions import clean_caption_text
+from media.network import SSRFBlockedError, safe_request
 from media.state import DEFAULT_USER_AGENT, load_cookies_for_host
 from media.urls import (
     BILIBILI_DYNAMIC_REGEX,
@@ -341,12 +342,15 @@ async def fetch_rednote_fallback(
     }
     try:
         timeout = aiohttp.ClientTimeout(total=12)
-        async with session.get(
-            proxy_url, headers=headers, allow_redirects=True, timeout=timeout
+        async with safe_request(
+            session, "GET", proxy_url, headers=headers, timeout=timeout
         ) as resp:
             if resp.status != 200:
                 return [], None, None
             page = await resp.text(errors="ignore")
+    except SSRFBlockedError as e:
+        logger.warning(f"[Media] Blocked fxrednote redirect: {e}")
+        return [], None, None
     except Exception as e:
         logger.info(f"[Media] fxrednote fallback error: {type(e).__name__}: {e}")
         return [], None, None
@@ -479,8 +483,8 @@ async def fetch_og_image_from_url(
     headers = {"User-Agent": DEFAULT_USER_AGENT}
     timeout = aiohttp.ClientTimeout(total=8)
     try:
-        async with session.get(
-            url, headers=headers, allow_redirects=True, timeout=timeout
+        async with safe_request(
+            session, "GET", url, headers=headers, timeout=timeout
         ) as resp:
             if resp.status != 200:
                 return None
@@ -516,6 +520,9 @@ async def fetch_og_image_from_url(
                 re.IGNORECASE,
             )
         if m:
-            return html.unescape(m.group(1)).strip()
+            candidate = urljoin(final_url, html.unescape(m.group(1)).strip())
+            if await validate_public_url(candidate):
+                return candidate
+            return None
 
     return None

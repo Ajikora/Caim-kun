@@ -645,24 +645,41 @@ def natural_sort_key(path: Path):
     ]
 
 
+BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".home.arpa", ".lan")
+
+
 def is_public_ip(ip_str: str) -> bool:
     """Returns True only if ip_str is a valid globally routable public IP address."""
     try:
         ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
     except ValueError:
         return False
-    return not (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
+
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        elif ip_obj.sixtofour is not None and not is_public_ip(str(ip_obj.sixtofour)):
+            return False
+        elif ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if not (is_public_ip(str(server_ip)) and is_public_ip(str(client_ip))):
+                return False
+
+    return bool(
+        ip_obj.is_global
+        and not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
     )
 
 
 def is_safe_public_url(url: str) -> bool:
-    """Synchronous check blocking non-HTTP(S) schemes, local hostnames, and private IP literals."""
+    """Synchronous check blocking non-HTTP(S) schemes, userinfo, local hostnames, and private IP literals."""
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -671,14 +688,22 @@ def is_safe_public_url(url: str) -> bool:
     if parsed.scheme not in ("http", "https"):
         return False
 
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False
-    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+    if parsed.username is not None or parsed.password is not None:
         return False
 
     try:
-        ipaddress.ip_address(host)
+        _ = parsed.port
+    except ValueError:
+        return False
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(BLOCKED_HOST_SUFFIXES):
+        return False
+
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
         return is_public_ip(host)
     except ValueError:
         return True

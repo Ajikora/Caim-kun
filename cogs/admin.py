@@ -33,6 +33,7 @@ _MEDIA_SUBMODULES = (
     "media.state",
     "media.dialogue",
     "media.urls",
+    "media.network",
     "media.captions",
     "media.process",
     "media.transcode",

@@ -14,6 +14,14 @@ from discord.ext import commands
 from shazamio import Shazam
 
 from media.dialogue import get_song_line
+from media.network import (
+    LocalSSRFProxy,
+    SSRFBlockedError,
+    YTDLP_SAFE_ARGS,
+    build_proxy_subprocess_env,
+    create_safe_http_session,
+    safe_request,
+)
 from media.process import run_process
 from media.state import COOKIES_FILE, DEFAULT_USER_AGENT
 from media.urls import (
@@ -130,6 +138,7 @@ class SongCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._own_session: aiohttp.ClientSession | None = None
+        self._own_proxy: LocalSSRFProxy | None = None
         self.shazam = Shazam()
         self.ctx_menu = app_commands.ContextMenu(
             name="Find Song",
@@ -146,13 +155,24 @@ class SongCog(commands.Cog):
         if session is not None and not session.closed:
             return session
         if self._own_session is None or self._own_session.closed:
-            self._own_session = aiohttp.ClientSession(
-                headers={"User-Agent": DEFAULT_USER_AGENT}
-            )
+            self._own_session = create_safe_http_session()
         return self._own_session
+
+    async def get_egress_proxy_url(self) -> str | None:
+        proxy = getattr(self.bot, "egress_proxy", None)
+        if proxy is not None and proxy.proxy_url:
+            return proxy.proxy_url
+        if self._own_proxy is None:
+            self._own_proxy = LocalSSRFProxy()
+        if not self._own_proxy.proxy_url:
+            await self._own_proxy.start()
+        return self._own_proxy.proxy_url
 
     async def cog_unload(self):
         self.bot.tree.remove_command(self.ctx_menu.name, type=self.ctx_menu.type)
+        if self._own_proxy is not None:
+            await self._own_proxy.close()
+            self._own_proxy = None
         if self._own_session is not None and not self._own_session.closed:
             await self._own_session.close()
             self._own_session = None
@@ -194,7 +214,7 @@ class SongCog(commands.Cog):
         session = self.get_http_session()
         timeout = aiohttp.ClientTimeout(total=30, sock_read=15)
         try:
-            async with session.get(url, timeout=timeout) as resp:
+            async with safe_request(session, "GET", url, timeout=timeout) as resp:
                 if resp.status != 200:
                     return None
                 if not await validate_public_url(str(resp.url)):
@@ -220,6 +240,9 @@ class SongCog(commands.Cog):
                             return None
                         fp.write(chunk)
                 return out_path if written > 0 else None
+        except SSRFBlockedError as e:
+            logger.warning(f"[Song] Blocked non-public direct media URL {url}: {e}")
+            return None
         except Exception as e:
             logger.info(f"[Song] Direct download failed: {type(e).__name__}: {e}")
             return None
@@ -228,10 +251,12 @@ class SongCog(commands.Cog):
         if not is_safe_public_url(url) or not await validate_public_url(url):
             return None
 
+        proxy_url = await self.get_egress_proxy_url()
         yt_cmd = [
             sys.executable,
             "-m",
             "yt_dlp",
+            *YTDLP_SAFE_ARGS,
             "--no-playlist",
             "--max-filesize",
             "50M",
@@ -240,6 +265,8 @@ class SongCog(commands.Cog):
             "-o",
             str(target_dir / "source.%(ext)s"),
         ]
+        if proxy_url:
+            yt_cmd += ["--proxy", proxy_url]
         if host_matches(url, ("bilibili.com", "b23.tv")):
             yt_cmd += [
                 "--add-headers",
@@ -252,7 +279,9 @@ class SongCog(commands.Cog):
         yt_cmd.append(url)
 
         try:
-            _, _, stderr = await run_process(yt_cmd, timeout=45)
+            _, _, stderr = await run_process(
+                yt_cmd, timeout=45, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
             logger.info(f"[Song] yt-dlp timed out for {url}")
             return None

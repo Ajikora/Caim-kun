@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from cogs.media import MediaCog
 from cogs.song import SongCog
 from media import process, transcode
+from media.network import YTDLP_SAFE_ARGS
 
 # Stand-ins for a downloader and its ffmpeg. Both report to the test over a local
 # connection, which closes when they end, and end by themselves once the test closes it.
@@ -84,8 +87,20 @@ signal.raise_signal(hangup)
 signal.raise_signal(signal.SIGTERM)
 print("still stopping")
 """
+# A downloader whose helper writes down the proxy settings it was given.
+HELPER_SETTINGS = """
+import json, os, sys
+names = ("http_proxy", "https_proxy", "no_proxy")
+with open(sys.argv[1], "w") as report:
+    json.dump([[k.lower(), v] for k, v in os.environ.items() if k.lower() in names], report)
+"""
+START_HELPER = """
+import subprocess, sys
+subprocess.run([sys.executable, "-I", "-S", "-c", *sys.argv[1:]])
+"""
 SLEEP = [sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"]
 URL = "https://example.com/post"
+PROXY = "http://127.0.0.1:9"
 spawn = asyncio.create_subprocess_exec
 
 
@@ -160,11 +175,15 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
     def assert_pipes_closed(self, proc):
         self.assertTrue(proc.stdout.at_eof() and proc.stderr.at_eof(), "a pipe is still open")
 
+    def cogs(self):
+        media, song = MediaCog.__new__(MediaCog), SongCog.__new__(SongCog)
+        media.gdl_config = media.cookies_file = self.folder / "missing"
+        media.bot = song.bot = SimpleNamespace(egress_proxy=SimpleNamespace(proxy_url=PROXY))
+        return media, song
+
     def callers(self):
         """Every use of an external program: name, time limit, result on a timeout, call."""
-        media = MediaCog.__new__(MediaCog)
-        media.gdl_config = media.cookies_file = self.folder / "missing"
-        song = SongCog.__new__(SongCog)
+        media, song = self.cogs()
         source = self.folder / "source.mp4"
         source.write_bytes(b"synthetic")
 
@@ -185,10 +204,16 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
             ("ffmpeg", 90, (-1, "timed out"), lambda: transcode._run_proc(["ffmpeg"])),
         ]
 
-    def replace_programs(self):
-        """Makes every caller start the stand-in downloader, with the caller's own options."""
+    def replace_programs(self, stand_in=None):
+        """Makes every caller start a stand-in, with the caller's own options.
+
+        Returns the list that the original commands are added to.
+        """
+        commands = []
+
         async def launch(*cmd, **options):
-            return await spawn(*self.downloader(), **options)
+            commands.append(cmd)
+            return await spawn(*(stand_in or self.downloader)(), **options)
 
         for target in (
             patch.object(asyncio, "create_subprocess_exec", launch),
@@ -197,6 +222,44 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         ):
             target.start()
             self.addCleanup(target.stop)
+        return commands
+
+    async def test_every_downloader_and_its_helper_get_only_the_proxy(self):
+        commands = self.replace_programs(lambda: [
+            sys.executable, "-I", "-S", "-c", START_HELPER, HELPER_SETTINGS,
+            str(self.folder / f"{len(commands)}.json"),
+        ])
+        # Settings of the computer itself, which would lead around the proxy.
+        names = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+        own = {**dict.fromkeys(names, "http://other"), "NO_PROXY": "*", "no_proxy": "*"}
+        proxied = set()
+        with patch.dict(os.environ, own):
+            for name, _, _, call in self.callers():
+                before = len(commands)
+                with contextlib.suppress(RuntimeError):  # nothing was downloaded
+                    await call()
+                for number, cmd in enumerate(commands[before:], before + 1):
+                    if not {"gallery_dl", "yt_dlp"} & set(cmd):
+                        continue  # ffmpeg and ffprobe with local files
+                    proxied.add(name)
+                    refuses = YTDLP_SAFE_ARGS if "yt_dlp" in cmd else ("--blacklist", "directlink")
+                    with self.subTest(name, program=cmd[2]):
+                        self.assertEqual(cmd[cmd.index("--proxy") + 1], PROXY)
+                        self.assertIn(" ".join(refuses), " ".join(cmd))
+                        settings = json.loads((self.folder / f"{number}.json").read_text())
+                        self.assertEqual({v for k, v in settings if k != "no_proxy"}, {PROXY})
+                        self.assertFalse([v for k, v in settings if k == "no_proxy" and v])
+        self.assertEqual(proxied, {"cover", "resolve", "gallery-dl", "yt-dlp", "song yt-dlp"})
+
+    async def test_refused_links_start_no_downloader(self):
+        commands = self.replace_programs(lambda: [sys.executable, "-c", ""])
+        media, song = self.cogs()
+        # The last one is public, but gallery-dl would fetch it as a plain file.
+        for url in ("http://127.0.0.1/post", "http://192.168.0.1/post", "https://example.com/a.jpg"):
+            with self.subTest(url):
+                self.assertEqual(await media.resolve_gallery_dl(url), ([], None, None))
+        self.assertIsNone(await song._download_with_ytdlp("http://127.0.0.1/post", self.folder))
+        self.assertEqual(commands, [])
 
     async def test_cancelling_any_caller_stops_downloader_and_helper(self):
         self.replace_programs()
