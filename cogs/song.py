@@ -22,6 +22,7 @@ from media.network import (
     create_safe_http_session,
     safe_request,
 )
+from media.process import run_process
 from media.state import COOKIES_FILE, DEFAULT_USER_AGENT
 from media.urls import (
     URL_REGEX,
@@ -277,17 +278,11 @@ class SongCog(commands.Cog):
             yt_cmd += ["--cookies", str(COOKIES_FILE)]
         yt_cmd.append(url)
 
-        proc = await asyncio.create_subprocess_exec(
-            *yt_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=build_proxy_subprocess_env(proxy_url),
-        )
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+            _, _, stderr = await run_process(
+                yt_cmd, timeout=45, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             logger.info(f"[Song] yt-dlp timed out for {url}")
             return None
 
@@ -308,7 +303,7 @@ class SongCog(commands.Cog):
             return src_path
 
         clip_path = target_dir / "clip.mp3"
-        proc = await asyncio.create_subprocess_exec(
+        cmd = [
             ffmpeg_bin,
             "-y",
             "-nostdin",
@@ -326,17 +321,13 @@ class SongCog(commands.Cog):
             "-b:a",
             "128k",
             str(clip_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        ]
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=25)
+            returncode, _, stderr = await run_process(cmd, timeout=25)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
 
-        if proc.returncode != 0 or not clip_path.exists() or clip_path.stat().st_size == 0:
+        if returncode != 0 or not clip_path.exists() or clip_path.stat().st_size == 0:
             if stderr:
                 logger.info(
                     f"[Song] ffmpeg audio extract failed: {stderr.decode('utf-8', errors='ignore').strip()}"

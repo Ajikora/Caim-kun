@@ -44,6 +44,7 @@ from media.network import (
     create_safe_http_session,
     safe_request,
 )
+from media.process import run_process
 from media.state import (
     COOKIES_FILE,
     DEFAULT_USER_AGENT,
@@ -433,17 +434,11 @@ class MediaCog(commands.Cog):
             cmd.append("--write-metadata")
         cmd += ["-D", str(target_dir), url]
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=build_proxy_subprocess_env(proxy_url),
-        )
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=25)
+            await run_process(
+                cmd, timeout=25, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
 
         files = [
@@ -812,24 +807,18 @@ class MediaCog(commands.Cog):
 
         proxy_url = await self.get_egress_proxy_url()
         cmd = self._gdl_base_cmd(proxy_url) + ["-J", url]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=build_proxy_subprocess_env(proxy_url),
-        )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+            returncode, stdout, stderr = await run_process(
+                cmd, timeout=30, env=build_proxy_subprocess_env(proxy_url)
+            )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return [], None, None
 
         if stderr:
             err_str = stderr.decode("utf-8", errors="replace").strip()
             await self.notify_cookie_expiry(url, err_str)
 
-        if proc.returncode != 0 or not stdout:
+        if returncode != 0 or not stdout:
             return [], None, None
 
         try:
@@ -1048,17 +1037,9 @@ class MediaCog(commands.Cog):
                 str(target_dir),
                 url,
             ]
-            proc = await asyncio.create_subprocess_exec(
-                *gdl_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=proxy_env,
-            )
             try:
-                _, gdl_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, _, gdl_err = await run_process(gdl_cmd, timeout=120, env=proxy_env)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Download timed out after 2 minutes.")
 
             files = [
@@ -1108,17 +1089,9 @@ class MediaCog(commands.Cog):
                 yt_cmd += ["--cookies", str(self.cookies_file)]
             yt_cmd.append(url)
 
-            proc = await asyncio.create_subprocess_exec(
-                *yt_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=proxy_env,
-            )
             try:
-                _, yt_err = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _, _, yt_err = await run_process(yt_cmd, timeout=120, env=proxy_env)
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 raise RuntimeError("Video download timed out after 2 minutes.")
 
             if yt_err:

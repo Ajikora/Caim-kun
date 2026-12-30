@@ -35,6 +35,7 @@ _MEDIA_SUBMODULES = (
     "media.urls",
     "media.network",
     "media.captions",
+    "media.process",
     "media.transcode",
     "media.extractors",
     "media.ui",

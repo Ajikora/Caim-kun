@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from media.process import run_process
 from media.urls import IMAGE_EXTS, VIDEO_EXTS  # noqa: F401
 
 logger = logging.getLogger("caim.transcode")
@@ -73,17 +74,10 @@ def optimize_image(path: Path, max_bytes: int, target_bytes: int) -> Path:
 
 
 async def _run_proc(cmd: list[str], timeout: float = 90.0) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return proc.returncode or 0, (stderr or stdout).decode("utf-8", errors="ignore")
+        returncode, stdout, stderr = await run_process(cmd, timeout)
+        return returncode or 0, (stderr or stdout).decode("utf-8", errors="ignore")
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
         return -1, "timed out"
 
 
@@ -100,21 +94,17 @@ async def compress_video_to_limit(src_path: Path, max_bytes: int) -> Path | None
 
     # 1. Read duration and audio stream presence via ffprobe
     try:
-        proc = await asyncio.create_subprocess_exec(
+        cmd = [
             ffprobe_bin,
             "-v", "error",
             "-show_entries", "format=duration",
             "-show_entries", "stream=codec_type",
             "-of", "json",
             str(src_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        ]
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            _, out, _ = await run_process(cmd, timeout=15.0)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return None
         probe = json.loads(out.decode("utf-8", errors="ignore"))
         duration = float((probe.get("format") or {}).get("duration") or 0)

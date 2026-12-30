@@ -318,12 +318,14 @@ class LocalSSRFProxy:
         self._server: asyncio.AbstractServer | None = None
         self.port: int | None = None
         self.proxy_url: str | None = None
+        # The task of each open connection, with its writers to the client and the server
+        self._connections: dict[asyncio.Task, list[asyncio.StreamWriter]] = {}
 
     async def start(self) -> str:
         if self._server is not None and self.proxy_url is not None:
             return self.proxy_url
         self._server = await asyncio.start_server(
-            self._handle_client,
+            self._accept,
             host="127.0.0.1",
             port=self._requested_port,
         )
@@ -336,8 +338,16 @@ class LocalSSRFProxy:
         return self.proxy_url
 
     async def close(self) -> None:
+        """Stops listening and ends all open connections, however long they would still run."""
         if self._server is not None:
             self._server.close()
+            while self._connections:
+                for task, writers in self._connections.items():
+                    for writer in writers:
+                        writer.transport.abort()  # close() would wait until all data is sent
+                    task.cancel()
+                # Repeated because Python 3.11 can miss a cancellation just as a connection opens
+                await asyncio.wait(self._connections, timeout=1)
             try:
                 await self._server.wait_closed()
             except Exception:
@@ -345,6 +355,11 @@ class LocalSSRFProxy:
             self._server = None
         self.port = None
         self.proxy_url = None
+
+    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.create_task(self._handle_client(reader, writer))
+        self._connections[task] = [writer]
+        task.add_done_callback(self._connections.pop)
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -393,6 +408,7 @@ class LocalSSRFProxy:
                         asyncio.open_connection(validated_ip, port),
                         timeout=PROXY_CONNECT_TIMEOUT,
                     )
+                    self._connections[asyncio.current_task()].append(upstream_writer)
                 except (OSError, asyncio.TimeoutError):
                     await _send_proxy_error(writer, "502 Bad Gateway")
                     return
@@ -431,6 +447,7 @@ class LocalSSRFProxy:
                     asyncio.open_connection(validated_ip, port),
                     timeout=PROXY_CONNECT_TIMEOUT,
                 )
+                self._connections[asyncio.current_task()].append(upstream_writer)
             except (OSError, asyncio.TimeoutError):
                 await _send_proxy_error(writer, "502 Bad Gateway")
                 return
