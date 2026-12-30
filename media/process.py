@@ -57,8 +57,12 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
         raise asyncio.CancelledError
 
 
-async def run_process(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
+async def run_process(
+    cmd: list[str], timeout: float, env: dict[str, str] | None = None
+) -> tuple[int, bytes, bytes]:
     """Runs cmd and returns its exit code, stdout and stderr.
+
+    env replaces the environment of cmd and of the programs it starts.
 
     On a timeout (raises TimeoutError), cancellation or pipe error, cmd and the
     programs it started are stopped first, so their files can be deleted.
@@ -67,6 +71,7 @@ async def run_process(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
         start_new_session=True,  # for os.killpg; ignored on Windows
     )
     try:
